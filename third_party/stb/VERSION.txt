@@ -1,0 +1,6 @@
+来源: https://github.com/nothings/stb
+分支: master
+获取方式: codeload.github.com 快照（<commit 号不可用，以上游 master 为准）
+获取日期: 2026-12-07
+包含: stb_image.h / stb_image_write.h / stb_truetype.h
+许可: MIT 或 Public Domain（见同目录 LICENSE）

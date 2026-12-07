@@ -77,12 +77,18 @@ bash tools/verify_env.sh
 推荐通过 `tools/run.sh` 调用，它会自动载入必需的 OpenGL 环境变量：
 
 ```bash
+# 生成目标图（.tgt + 预览 PNG）
+bash tools/run.sh solver gen-targets --preset demo --size 128 --seed 7
+
 # 求解：三张目标图 -> 体素模型
 bash tools/run.sh solver --target a.tgt b.tgt c.tgt --res 64 --out out.vox
 
 # 查看：加载体素模型并实时渲染
 bash tools/run.sh studio out.vox
 ```
+
+目标图预设：`demo`（圆/方/环）、`glyph`（A/B/C）、`mixed`（圆/字母/方）、`noise`（随机，用于压力测试）。
+`.tgt` 与预览图中**白色 = 期望出现影子的区域**。
 
 也可以直接运行 `build/` 下的可执行文件，但需自行 `source tools/env.sh`。
 

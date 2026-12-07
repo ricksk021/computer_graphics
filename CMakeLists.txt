@@ -24,6 +24,11 @@ endif()
 # 版本号在编译期注入，避免 CMakeLists 与 C++ 源码两处维护
 add_compile_definitions(SHADOW_VERSION="${PROJECT_VERSION}")
 
+# ---------------------------------------------------------------- 第三方
+# 只提供头文件路径：stb 是 header-only 的，具体实现由使用它的 .cpp 定义。
+add_library(stb INTERFACE)
+target_include_directories(stb INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+
 # ---------------------------------------------------------------- 核心库
 # 求解器、渲染器、两个前端共用的代码。不依赖 OpenGL，
 # 这样命令行工具可以在纯终端环境（无 GPU / 无显示）下运行与做实验。
@@ -32,8 +37,11 @@ add_library(shadow_core STATIC
     src/core/voxel.cpp
     src/core/image.cpp
     src/core/io.cpp
+    src/core/png.cpp
+    src/core/target_gen.cpp
 )
 target_include_directories(shadow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(shadow_core PUBLIC stb)
 
 # ---------------------------------------------------------------- 测试
 enable_testing()
@@ -41,6 +49,10 @@ enable_testing()
 add_executable(test_io tests/test_io.cpp)
 target_link_libraries(test_io PRIVATE shadow_core)
 add_test(NAME io COMMAND test_io)
+
+add_executable(test_target_gen tests/test_target_gen.cpp)
+target_link_libraries(test_target_gen PRIVATE shadow_core)
+add_test(NAME target_gen COMMAND test_target_gen)
 
 # ---------------------------------------------------------------- 命令行求解器
 add_executable(shadow_solver src/cli/main_cli.cpp)
