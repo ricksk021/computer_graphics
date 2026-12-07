@@ -2,6 +2,8 @@
 
 > 从二维图像逆向求解三维形体 —— 一个关于"逆向渲染"的实时交互系统。
 
+> **项目状态**：开发中。当前处于脚手架阶段（S0.x），核心功能尚未实现。
+
 ## 这是什么
 
 给程序三张二维图像，它输出一堆**看起来毫无意义的体素方块**；三盏灯照下去，三面墙上的影子恰好是三张图像。
@@ -49,7 +51,18 @@ cmake --build build -j
 
 产物：`build/shadow_solver`（命令行）与 `build/shadow_studio`（图形界面）。
 
-> 在 WSL2 中运行图形界面需要指定渲染后端，`tools/run.sh` 已封装好相应环境变量。
+> 在 WSL2 中运行图形界面需要指定渲染后端。环境变量统一封装在 `tools/env.sh`，运行前请先 `source tools/env.sh`；
+> 环境是否就绪用 `bash tools/verify_env.sh` 检查（会真实编译并运行一个 GL 探针，而不是只看 `glxinfo`）。
+
+## 环境自检
+
+```bash
+source tools/env.sh
+bash tools/verify_env.sh
+```
+
+检查系统软件包、WSLg 显示、GPU 直通、四个环境变量，以及 3D 纹理 / FBO / GLSL 是否可用。
+全部通过时退出码为 0，否则打印修复建议。
 
 ## 使用
 
