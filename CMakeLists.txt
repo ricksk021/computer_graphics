@@ -29,8 +29,18 @@ add_compile_definitions(SHADOW_VERSION="${PROJECT_VERSION}")
 # 这样命令行工具可以在纯终端环境（无 GPU / 无显示）下运行与做实验。
 add_library(shadow_core STATIC
     src/core/version.cpp
+    src/core/voxel.cpp
+    src/core/image.cpp
+    src/core/io.cpp
 )
 target_include_directories(shadow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# ---------------------------------------------------------------- 测试
+enable_testing()
+
+add_executable(test_io tests/test_io.cpp)
+target_link_libraries(test_io PRIVATE shadow_core)
+add_test(NAME io COMMAND test_io)
 
 # ---------------------------------------------------------------- 命令行求解器
 add_executable(shadow_solver src/cli/main_cli.cpp)

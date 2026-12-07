@@ -51,6 +51,14 @@ cmake --build build -j
 
 产物：`build/shadow_solver`（命令行）与 `build/shadow_studio`（图形界面）。
 
+## 测试
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+目前覆盖 `.vox` / `.tgt` 的读写往返、文件布局、边界情形与全部错误分支。
+
 > 在 WSL2 中运行图形界面需要指定渲染后端。环境变量统一封装在 `tools/env.sh`，运行前请先 `source tools/env.sh`；
 > 环境是否就绪用 `bash tools/verify_env.sh` 检查（会真实编译并运行一个 GL 探针，而不是只看 `glxinfo`）。
 
