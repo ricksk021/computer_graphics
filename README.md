@@ -66,13 +66,17 @@ bash tools/verify_env.sh
 
 ## 使用
 
+推荐通过 `tools/run.sh` 调用，它会自动载入必需的 OpenGL 环境变量：
+
 ```bash
 # 求解：三张目标图 -> 体素模型
-./build/shadow_solver --target a.tgt b.tgt c.tgt --res 64 --out out.vox
+bash tools/run.sh solver --target a.tgt b.tgt c.tgt --res 64 --out out.vox
 
 # 查看：加载体素模型并实时渲染
-./build/shadow_studio out.vox
+bash tools/run.sh studio out.vox
 ```
+
+也可以直接运行 `build/` 下的可执行文件，但需自行 `source tools/env.sh`。
 
 ## 致谢
 
