@@ -1,0 +1,80 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(shadow_sculpture
+    VERSION 0.1.0
+    DESCRIPTION "光影雕塑：从二维图像逆向求解三维形体"
+    LANGUAGES CXX)
+
+# ---------------------------------------------------------------- 基本设置
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "构建类型" FORCE)
+endif()
+
+if(MSVC)
+    add_compile_options(/W3)
+else()
+    add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+# 版本号在编译期注入，避免 CMakeLists 与 C++ 源码两处维护
+add_compile_definitions(SHADOW_VERSION="${PROJECT_VERSION}")
+
+# ---------------------------------------------------------------- 核心库
+# 求解器、渲染器、两个前端共用的代码。不依赖 OpenGL，
+# 这样命令行工具可以在纯终端环境（无 GPU / 无显示）下运行与做实验。
+add_library(shadow_core STATIC
+    src/core/version.cpp
+)
+target_include_directories(shadow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# ---------------------------------------------------------------- 命令行求解器
+add_executable(shadow_solver src/cli/main_cli.cpp)
+target_link_libraries(shadow_solver PRIVATE shadow_core)
+
+# ---------------------------------------------------------------- 图形界面
+add_executable(shadow_studio src/app/main_gui.cpp)
+target_link_libraries(shadow_studio PRIVATE shadow_core)
+
+# ---------------------------------------------------------------- OpenGL 依赖
+# S0.3 只打通构建链路；真正使用在 S2.1。
+# 用 pkg-config 而不是 find_package(glfw3)：后者依赖发行版是否提供 cmake 配置，
+# pkg-config 在 Ubuntu 上更稳定。
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GLFW3 REQUIRED IMPORTED_TARGET glfw3)
+pkg_check_modules(GLEW  REQUIRED IMPORTED_TARGET glew)
+find_package(OpenGL REQUIRED)
+
+target_link_libraries(shadow_studio PRIVATE
+    PkgConfig::GLFW3
+    PkgConfig::GLEW
+    OpenGL::GL)
+
+# ---------------------------------------------------------------- 构建摘要
+# 新版 FindOpenGL 用 OPENGL_opengl_LIBRARY，旧版用 OPENGL_gl_LIBRARY，
+# 都取不到时说明靠 OpenGL::GL 导入目标传递，这里统一成一个可读的字符串。
+if(DEFINED OPENGL_opengl_LIBRARY AND OPENGL_opengl_LIBRARY)
+    set(SHADOW_OPENGL_IMPL "${OPENGL_opengl_LIBRARY}")
+elseif(DEFINED OPENGL_gl_LIBRARY AND OPENGL_gl_LIBRARY)
+    set(SHADOW_OPENGL_IMPL "${OPENGL_gl_LIBRARY}")
+else()
+    set(SHADOW_OPENGL_IMPL "OpenGL::GL（导入目标）")
+endif()
+
+message(STATUS "")
+message(STATUS "========== 光影雕塑 构建配置 ==========")
+message(STATUS "  版本        : ${PROJECT_VERSION}")
+message(STATUS "  构建类型    : ${CMAKE_BUILD_TYPE}")
+message(STATUS "  C++ 标准    : C++${CMAKE_CXX_STANDARD}")
+message(STATUS "  编译器      : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+message(STATUS "  GLFW        : ${GLFW3_VERSION}")
+message(STATUS "  GLEW        : ${GLEW_VERSION}")
+message(STATUS "  OpenGL 库   : ${SHADOW_OPENGL_IMPL}")
+message(STATUS "  源码目录    : ${CMAKE_CURRENT_SOURCE_DIR}")
+message(STATUS "  构建目录    : ${CMAKE_BINARY_DIR}")
+message(STATUS "======================================")
+message(STATUS "")
