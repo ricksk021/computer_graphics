@@ -1,0 +1,71 @@
+# 光影雕塑 / Shadow Sculpture
+
+> 从二维图像逆向求解三维形体 —— 一个关于"逆向渲染"的实时交互系统。
+
+## 这是什么
+
+给程序三张二维图像，它输出一堆**看起来毫无意义的体素方块**；三盏灯照下去，三面墙上的影子恰好是三张图像。
+
+通常的图形学流程是"有几何 → 算阴影"，本项目反过来：**给定阴影 → 求几何**。这是一个病态的逆问题（三张二维约束要去定一个三维体），我们用离散优化 + 多分辨率 + 正则化把它变成可实时求解的问题，并配了一个实时体素光线步进渲染器来展示结果。
+
+## 主要特性
+
+- **求解器**：64³ 体素网格、多视图投影约束、覆盖计数增量更新、贪心扫描 + 随机重启、多分辨率金字塔、结构正则化
+- **渲染器**：全屏 DDA 光线步进（无网格、无阴影贴图）、软阴影、环境光遮蔽、ACES 色调映射、泛光、渐进累积
+- **交互**：实时拖拽灯光观察影子溃散、优化过程回放、目标图切换
+- **实验**：多组对比实验与收敛曲线，全部可复现
+
+## 目录结构
+
+```
+src/core/        体素网格、图像、文件格式读写、参数
+src/solver/      投影算子、覆盖计数、优化器、多分辨率
+src/render/      OpenGL 上下文、相机、场景、GLSL 着色器
+src/app/         图形界面（编辑器与演示）
+src/cli/         无窗口批处理（求解 / 实验 / 导出）
+third_party/     第三方源码（ImGui、stb 等）
+assets/targets/  目标图像
+assets/fonts/    字体（用于剪影输入）
+experiments/     实验脚本与结果
+tools/           环境自检与构建辅助脚本
+docs/            截图与图表
+```
+
+## 依赖
+
+- Linux（在 WSL2 / Ubuntu 24.04+ 上开发与验证）
+- C++17 编译器（GCC 13+）
+- CMake 3.20+
+- OpenGL 3.3 Core 及以上
+- GLFW3、GLEW、GLM
+- 第三方源码：Dear ImGui、stb（已随仓库提供）
+
+## 构建
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+产物：`build/shadow_solver`（命令行）与 `build/shadow_studio`（图形界面）。
+
+> 在 WSL2 中运行图形界面需要指定渲染后端，`tools/run.sh` 已封装好相应环境变量。
+
+## 使用
+
+```bash
+# 求解：三张目标图 -> 体素模型
+./build/shadow_solver --target a.tgt b.tgt c.tgt --res 64 --out out.vox
+
+# 查看：加载体素模型并实时渲染
+./build/shadow_studio out.vox
+```
+
+## 致谢
+
+体素光线步进参考 Amanatides & Woo 的快速体素遍历算法（A Fast Voxel Traversal Algorithm for Ray Tracing, 1987）。
+界面使用 [Dear ImGui](https://github.com/ocornut/imgui)，图像读写使用 [stb](https://github.com/nothings/stb)。
+
+## 许可
+
+课程项目，仅供学习交流。
