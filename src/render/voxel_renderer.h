@@ -50,8 +50,11 @@ public:
     // 像素 (i,j) 与 CPU 投影器的采样规则严格一致：像素中心映射回体素索引后沿轴查找。
     // 这是 S2.4 交叉验证的核心——GPU 结果必须与 CPU 求解器的三视图逐像素相同。
     bool init_shadow_pass(std::string* error);
-    // binary = true 输出纯黑白（对拍用），false 按墙面配色（显示用）
-    void render_shadow(int axis, int width, int height, bool binary = true);
+    // binary = true 输出纯黑白（对拍用），false 按墙面配色（显示用）。
+    // direction 非空时按该光方向做三维遍历（灯被偏转时用）；为空则走轴向查表，
+    // 后者与 CPU 投影器逐像素等价，是 S2.4 的对拍基准。
+    void render_shadow(int axis, int width, int height, bool binary = true,
+                       const float* direction = nullptr);
 
     bool ready() const { return program_.id() != 0 && texture_ != 0; }
 

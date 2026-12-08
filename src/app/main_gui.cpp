@@ -56,6 +56,8 @@ void print_usage() {
     std::printf("  --bloom <值>         泛光强度（默认 0.55）\n");
     std::printf("  --vignette <值>      渐晕强度（默认 0.35）\n");
     std::printf("  --verify-tonemap     色调映射自检：高光不过曝、有滚降、泛光可调\n");
+    std::printf("  --verify-demo        演示自检：影子与目标图的吻合度，及灯偏转 30° 后是否溃散\n");
+    std::printf("  --target <文件>      演示自检用的目标图（.tgt）\n");
     std::printf("  --room               渲染三面墙与地面（默认关闭，只画雕塑）\n");
     std::printf("  --shadow-size <像素> 影子图对拍用的图像边长（默认 128）\n");
     std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048）\n");
@@ -386,6 +388,8 @@ int main(int argc, char** argv) {
     bool verify_light = false;
     bool verify_soft = false;
     bool verify_tonemap = false;
+    bool verify_demo = false;
+    std::string target_path;
     int tonemap_on = 1;
     float exposure = 1.0f;
     float bloom_strength = 0.55f;
@@ -438,6 +442,18 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-tonemap") {
             verify_tonemap = true;
+            continue;
+        }
+        if (arg == "--verify-demo") {
+            verify_demo = true;
+            continue;
+        }
+        if (arg == "--target") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --target 缺少取值\n");
+                return 2;
+            }
+            target_path = argv[++i];
             continue;
         }
         if (arg == "--tonemap") {
@@ -736,6 +752,138 @@ int main(int argc, char** argv) {
 
         fbo.destroy();
         marker_renderer.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 演示自检：影子与目标图的吻合度，以及灯偏转 30° 之后是否溃散 ----
+    // 用 IoU（交并比）度量：影子像素集与目标图白色像素集的交集 / 并集。
+    if (verify_demo) {
+        std::printf("\n===== 演示自检 =====\n");
+        if (target_path.empty()) {
+            std::fprintf(stderr, "错误: --verify-demo 需要 --target 指定目标图\n");
+            renderer.destroy();
+            app.shutdown();
+            return 2;
+        }
+
+        shadow::TargetSet targets;
+        const shadow::io::Result loaded = shadow::io::load_tgt(target_path, targets);
+        if (!loaded.ok()) {
+            std::fprintf(stderr, "读取目标图失败: %s\n", loaded.message.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        const int size = targets.width();
+        std::printf("目标图 %s，%zu 个视图，%dx%d\n\n", target_path.c_str(), targets.count(), size,
+                    targets.height());
+
+        shadow::Framebuffer fbo;
+        if (!fbo.init(size, size, &error)) {
+            std::fprintf(stderr, "帧缓冲创建失败: %s\n", error.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        auto render_bits = [&](int axis, const float* dir, std::vector<uint8_t>& bits) {
+            fbo.bind();
+            glViewport(0, 0, size, size);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            renderer.render_shadow(axis, size, size, /*binary=*/true, dir);
+
+            std::vector<uint8_t> rgb;
+            read_pixels(size, size, fbo.id(), rgb, /*flip_rows=*/false);
+            bits.assign(static_cast<size_t>(size) * size, 0);
+            for (int p = 0; p < size * size; ++p) {
+                bits[static_cast<size_t>(p)] = rgb[static_cast<size_t>(p) * 3] > 128 ? 1 : 0;
+            }
+        };
+
+        auto iou_of = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+            size_t inter = 0;
+            size_t uni = 0;
+            for (size_t p = 0; p < a.size(); ++p) {
+                if (a[p] && b[p]) ++inter;
+                if (a[p] || b[p]) ++uni;
+            }
+            return uni > 0 ? static_cast<double>(inter) / static_cast<double>(uni) : 1.0;
+        };
+
+        // 三盏灯的基准方向（从接影面指向光源）
+        const float bases[3][3] = {{-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f}};
+        // 各轴用来做偏转的切向
+        const float tangents[3][3] = {{0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}};
+
+        const char* names[3] = {"X 面", "Y 面", "Z 面"};
+        double iou_axis[3] = {0.0, 0.0, 0.0};
+        double iou_tilt[3] = {0.0, 0.0, 0.0};
+        int dda_zero_mismatch = 0;
+
+        for (int axis = 0; axis < 3; ++axis) {
+            std::vector<uint8_t> axial_bits;
+            render_bits(axis, nullptr, axial_bits);
+
+            // 先验证"偏转路径"本身：用 DDA 走一遍 0°（基准方向），
+            // 结果必须与轴向查表一致，否则后面"偏转后溃散"的数字毫无意义。
+            std::vector<uint8_t> dda_bits;
+            render_bits(axis, bases[axis], dda_bits);
+            for (size_t p = 0; p < axial_bits.size(); ++p) {
+                if (axial_bits[p] != dda_bits[p]) ++dda_zero_mismatch;
+            }
+
+            const shadow::Image& target = targets.view(static_cast<size_t>(axis));
+            std::vector<uint8_t> tbits(static_cast<size_t>(size) * size, 0);
+            for (int p = 0; p < size * size; ++p) {
+                tbits[static_cast<size_t>(p)] = target.bytes()[static_cast<size_t>(p)] != 0 ? 1 : 0;
+            }
+            iou_axis[axis] = iou_of(axial_bits, tbits);
+
+            // 沿切向偏转 30°（tan30 ≈ 0.5774）
+            float tilted[3];
+            for (int c = 0; c < 3; ++c) {
+                tilted[c] = bases[axis][c] + tangents[axis][c] * 0.5774f;
+            }
+            std::vector<uint8_t> tilt_bits;
+            render_bits(axis, tilted, tilt_bits);
+            iou_tilt[axis] = iou_of(tilt_bits, tbits);
+
+            std::printf("  %s：正对光 IoU %5.3f   |   灯偏转 30° IoU %5.3f   （下降 %.3f）\n",
+                        names[axis], iou_axis[axis], iou_tilt[axis],
+                        iou_axis[axis] - iou_tilt[axis]);
+        }
+
+        std::printf("\n  偏转路径自校验：DDA 走 0° 与轴向查表的差异像素 %d 个  %s\n",
+                    dda_zero_mismatch,
+                    dda_zero_mismatch == 0 ? "✓ 两条路径在 0° 完全一致" : "✗ 偏转路径有误");
+
+        double sum_axis = 0.0;
+        double sum_tilt = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            sum_axis += iou_axis[k];
+            sum_tilt += iou_tilt[k];
+        }
+        const double mean_axis = sum_axis / 3.0;
+        const double mean_tilt = sum_tilt / 3.0;
+        std::printf("\n  平均 IoU：正对光 %.3f，偏转 30° 后 %.3f\n", mean_axis, mean_tilt);
+
+        // 判据：正对光时必须明显吻合（> 0.75），偏转后必须明显变差（下降 > 0.15），
+        //       且偏转路径在 0° 时必须与轴向查表完全一致（否则数字不可信）。
+        const bool recognizable = mean_axis > 0.75;
+        const bool collapses = (mean_axis - mean_tilt) > 0.15;
+        const bool path_ok = (dda_zero_mismatch == 0);
+        std::printf("  影子可辨认：%s\n", recognizable ? "是 ✓" : "否 ✗");
+        std::printf("  偏转后溃散：%s\n", collapses ? "是 ✓" : "否 ✗");
+        std::printf("  偏转路径可信：%s\n", path_ok ? "是 ✓" : "否 ✗");
+
+        const bool passed = recognizable && collapses && path_ok;
+        std::printf("\n%s\n", passed ? "演示自检通过" : "演示自检未通过");
+
+        fbo.destroy();
         renderer.destroy();
         app.shutdown();
         return passed ? 0 : 1;

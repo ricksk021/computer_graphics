@@ -478,6 +478,51 @@ uniform vec3  uGridRes;
 uniform vec2  uRes;
 uniform int   uAxis;   // 0 = X, 1 = Y, 2 = Z
 uniform int   uBinary; // 1 = 纯黑白（对拍用），0 = 按墙面配色（显示用）
+uniform int   uUseDir; // 1 = 按 uShadowDir 方向遍历（灯被偏转时用）；0 = 轴向查表
+uniform vec3  uShadowDir;
+
+// 从墙面点沿给定方向遍历，判断是否被挡。
+// 轴向时（uUseDir = 0）不走这里，以保证与 CPU 投影器的逐像素一致性。
+bool march_occluded(vec3 ro, vec3 rd, ivec3 n) {
+    vec3 inv = vec3(abs(rd.x) < 1e-9 ? 1e30 : 1.0 / rd.x,
+                    abs(rd.y) < 1e-9 ? 1e30 : 1.0 / rd.y,
+                    abs(rd.z) < 1e-9 ? 1e30 : 1.0 / rd.z);
+    vec3 ta = (-1.0 - ro) * inv;
+    vec3 tb = (1.0 - ro) * inv;
+    float tEnter = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
+    float tExit = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+    if (tExit <= max(tEnter, 0.0)) return false;
+    tEnter = max(tEnter, 0.0);
+
+    vec3 p = (ro + rd * tEnter + 1.0) * 0.5;
+    vec3 d01 = rd * 0.5;
+    vec3 res = uGridRes;
+    ivec3 cell = clamp(ivec3(floor(p * res)), ivec3(0), n - 1);
+    ivec3 stp = ivec3(sign(d01));
+    vec3 tDelta = vec3(abs(d01.x) < 1e-9 ? 1e30 : (1.0 / res.x) / abs(d01.x),
+                       abs(d01.y) < 1e-9 ? 1e30 : (1.0 / res.y) / abs(d01.y),
+                       abs(d01.z) < 1e-9 ? 1e30 : (1.0 / res.z) / abs(d01.z));
+    vec3 nextB = (vec3(cell) + max(vec3(stp), vec3(0.0))) / res;
+    vec3 tMax = vec3(abs(d01.x) < 1e-9 ? 1e30 : (nextB.x - p.x) / d01.x,
+                     abs(d01.y) < 1e-9 ? 1e30 : (nextB.y - p.y) / d01.y,
+                     abs(d01.z) < 1e-9 ? 1e30 : (nextB.z - p.z) / d01.z);
+
+    for (int i = 0; i < 1024; ++i) {
+        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, n))) return false;
+        if (texelFetch(uVoxels, cell, 0).r > 0.5) return true;
+        if (tMax.x < tMax.y && tMax.x < tMax.z) {
+            cell.x += stp.x;
+            tMax.x += tDelta.x;
+        } else if (tMax.y < tMax.z) {
+            cell.y += stp.y;
+            tMax.y += tDelta.y;
+        } else {
+            cell.z += stp.z;
+            tMax.z += tDelta.z;
+        }
+    }
+    return false;
+}
 
 void main() {
     // 与 CPU 投影器完全一致的采样：像素中心 -> [0,1] -> 体素索引
@@ -496,20 +541,34 @@ void main() {
     }
     idx = clamp(idx, ivec2(0), ivec2(n.x - 1, n.y - 1));
 
-    // 沿该轴查找是否有占据体素挡光
     bool shadowed = false;
-    const int MAX = 512;
-    if (uAxis == 0) {
-        for (int x = n.x - 1; x >= 0 && x < MAX; --x) {
-            if (texelFetch(uVoxels, ivec3(x, idx.x, idx.y), 0).r > 0.5) { shadowed = true; break; }
+    if (uUseDir == 1) {
+        // 灯被偏转：从接影面上的点沿光照方向做真正的三维遍历
+        vec3 p01;
+        if (uAxis == 0) {
+            p01 = vec3(1.0, (float(idx.x) + 0.5) / uGridRes.y, (float(idx.y) + 0.5) / uGridRes.z);
+        } else if (uAxis == 1) {
+            p01 = vec3((float(idx.x) + 0.5) / uGridRes.x, 0.0, (float(idx.y) + 0.5) / uGridRes.z);
+        } else {
+            p01 = vec3((float(idx.x) + 0.5) / uGridRes.x, (float(idx.y) + 0.5) / uGridRes.y, 1.0);
         }
-    } else if (uAxis == 1) {
-        for (int y = n.y - 1; y >= 0 && y < MAX; --y) {
-            if (texelFetch(uVoxels, ivec3(idx.x, y, idx.y), 0).r > 0.5) { shadowed = true; break; }
-        }
+        vec3 world_p = p01 * 2.0 - 1.0;
+        shadowed = march_occluded(world_p + uShadowDir * 0.002, normalize(uShadowDir), n);
     } else {
-        for (int z = n.z - 1; z >= 0 && z < MAX; --z) {
-            if (texelFetch(uVoxels, ivec3(idx.x, idx.y, z), 0).r > 0.5) { shadowed = true; break; }
+        // 轴向查表（与 CPU 投影器逐像素等价）
+        const int MAX = 512;
+        if (uAxis == 0) {
+            for (int x = n.x - 1; x >= 0 && x < MAX; --x) {
+                if (texelFetch(uVoxels, ivec3(x, idx.x, idx.y), 0).r > 0.5) { shadowed = true; break; }
+            }
+        } else if (uAxis == 1) {
+            for (int y = n.y - 1; y >= 0 && y < MAX; --y) {
+                if (texelFetch(uVoxels, ivec3(idx.x, y, idx.y), 0).r > 0.5) { shadowed = true; break; }
+            }
+        } else {
+            for (int z = n.z - 1; z >= 0 && z < MAX; --z) {
+                if (texelFetch(uVoxels, ivec3(idx.x, idx.y, z), 0).r > 0.5) { shadowed = true; break; }
+            }
         }
     }
 
@@ -553,7 +612,8 @@ void VoxelRenderer::set_ao(float radius, int samples) {
     ao_samples_ = samples;
 }
 
-void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary) {
+void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary,
+                                  const float* direction) {
     if (!ready() || shadow_program_.id() == 0 || width <= 0 || height <= 0) return;
 
     shadow_program_.use();
@@ -566,6 +626,13 @@ void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary) 
                 static_cast<float>(height));
     glUniform1i(shadow_program_.uniform("uAxis"), axis);
     glUniform1i(shadow_program_.uniform("uBinary"), binary ? 1 : 0);
+    glUniform1i(shadow_program_.uniform("uUseDir"), direction != nullptr ? 1 : 0);
+    if (direction != nullptr) {
+        glUniform3f(shadow_program_.uniform("uShadowDir"), direction[0], direction[1],
+                    direction[2]);
+    } else {
+        glUniform3f(shadow_program_.uniform("uShadowDir"), 0.0f, 0.0f, 0.0f);
+    }
 
     triangle_.draw();
 }
