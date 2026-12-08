@@ -88,7 +88,9 @@ target_link_libraries(shadow_solver PRIVATE shadow_core)
 # 这样命令行工具（求解器、测试）在无 GPU / 无显示的机器上照样能跑。
 add_executable(shadow_studio
     src/app/main_gui.cpp
-    src/render/gl_app.cpp)
+    src/render/gl_app.cpp
+    src/render/voxel_renderer.cpp
+    src/render/dda_reference.cpp)
 target_link_libraries(shadow_studio PRIVATE shadow_core)
 
 # ---------------------------------------------------------------- OpenGL 依赖

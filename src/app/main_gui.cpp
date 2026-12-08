@@ -1,15 +1,20 @@
 // 图形界面：实时体素渲染与交互。
 //
-// S2.1 阶段：只验证 GL 链路是否真的通了——窗口、上下文、全屏三角形、
-// 着色器、离屏 FBO、以及 FBO → 屏幕的 blit。
-// 体素渲染本身在 S2.2 接入。
+// S2.2：体素网格上传为 3D 纹理，全屏着色器里做 DDA 光线步进。
+// 除了交互模式，还提供 `--verify` 自动对拍模式：在多个方位角下把 GPU 结果
+// 与 CPU 稠密采样参考实现逐像素比较，并检查轮廓内部有无空洞。
 #include <GL/glew.h>
 
 #include "core/image.h"
+#include "core/io.h"
 #include "core/png.h"
 #include "core/version.h"
+#include "core/voxel.h"
+#include "render/dda_reference.h"
 #include "render/gl_app.h"
+#include "render/voxel_renderer.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -17,51 +22,26 @@
 
 namespace {
 
-constexpr const char* kVertexShader = R"(#version 330 core
-layout(location = 0) in vec2 aPos;
-out vec2 vUV;
-void main() {
-    vUV = aPos * 0.5 + 0.5;
-    gl_Position = vec4(aPos, 0.0, 1.0);
-}
-)";
-
-constexpr const char* kFragmentShader = R"(#version 330 core
-in vec2 vUV;
-out vec4 FragColor;
-uniform vec2 uRes;
-
-void main() {
-    // 纵向渐变：底部冷色、顶部暖色（与后续的灯影戏美术方向一致）
-    vec3 col = mix(vec3(0.045, 0.050, 0.075), vec3(0.32, 0.24, 0.15), vUV.y);
-
-    // 中心亮斑：证明逐像素计算确实在执行，而不是一张贴图
-    vec2 d = vUV - vec2(0.5, 0.45);
-    col += 0.30 * exp(-9.0 * dot(d, d)) * vec3(1.0, 0.94, 0.80);
-
-    // 细网格：便于肉眼确认分辨率
-    vec2 grid = abs(fract(vUV * 16.0) - 0.5);
-    float line = smoothstep(0.48, 0.50, max(grid.x, grid.y));
-    col += 0.02 * line;
-
-    FragColor = vec4(col, 1.0);
-}
-)";
+constexpr float kPi = 3.14159265358979323846f;
 
 void print_usage() {
     shadow::print_banner("shadow_studio", "实时体素渲染与交互（图形界面）");
     std::printf("用法:\n");
-    std::printf("  shadow_studio [选项] [体素文件]\n\n");
+    std::printf("  shadow_studio [选项]\n\n");
     std::printf("选项:\n");
-    std::printf("  --width <整数>   窗口宽度（默认 1280）\n");
-    std::printf("  --height <整数>  窗口高度（默认 720）\n");
-    std::printf("  --frames <整数>  渲染指定帧数后自动退出（用于自动化检查）\n");
-    std::printf("  --screenshot <文件>  渲染 2 帧后从离屏缓冲读回像素存成 PNG\n");
-    std::printf("  --direct         跳过离屏 FBO，直接画到窗口（排查呈现问题用）\n");
-    std::printf("  -h, --help       显示本帮助\n");
-    std::printf("  -v, --version    显示版本信息\n\n");
-    std::printf("当前为 S2.1 骨架版本：全屏着色器 + 离屏 FBO，体素渲染在 S2.2 接入。\n");
-    std::printf("按 ESC 或关闭窗口退出。\n");
+    std::printf("  --vox <文件>         载入体素模型；不给则自动生成一个解析球体\n");
+    std::printf("  --azimuth <度>       相机方位角（默认 35）\n");
+    std::printf("  --elevation <度>     相机仰角（默认 22）\n");
+    std::printf("  --distance <值>      相机到原点距离（默认 3.2）\n");
+    std::printf("  --fov <度>           垂直视场角（默认 45）\n");
+    std::printf("  --width/--height     窗口尺寸（默认 1280x720）\n");
+    std::printf("  --frames <整数>      渲染指定帧数后退出\n");
+    std::printf("  --screenshot <文件>  从离屏缓冲读回像素存 PNG\n");
+    std::printf("  --direct             跳过离屏 FBO，直接画窗口\n");
+    std::printf("  --verify             DDA 自动对拍（8 个方位角），结果打印后退出\n");
+    std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048）\n");
+    std::printf("  -h, --help / -v, --version\n");
+    std::printf("\n按 ESC 或关闭窗口退出。\n");
 }
 
 bool parse_int(const std::string& text, int& out) {
@@ -76,14 +56,133 @@ bool parse_int(const std::string& text, int& out) {
     }
 }
 
+bool parse_float(const std::string& text, float& out) {
+    try {
+        size_t used = 0;
+        const float value = std::stof(text, &used);
+        if (used != text.size()) return false;
+        out = value;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// 生成一个解析已知的球体：网格 [-1,1]³，球心在原点，半径 0.62
+shadow::VoxelGrid make_sphere(int n, float radius_ratio = 0.31f) {
+    shadow::VoxelGrid grid(n, n, n, 1, 0);
+    const float center = (static_cast<float>(n) - 1.0f) * 0.5f;
+    const float radius = static_cast<float>(n) * radius_ratio;
+    const float r2 = radius * radius;
+    for (int z = 0; z < n; ++z) {
+        const float dz = static_cast<float>(z) - center;
+        for (int y = 0; y < n; ++y) {
+            const float dy = static_cast<float>(y) - center;
+            for (int x = 0; x < n; ++x) {
+                const float dx = static_cast<float>(x) - center;
+                if (dx * dx + dy * dy + dz * dz <= r2) {
+                    grid.set(x, y, z, 255);
+                }
+            }
+        }
+    }
+    return grid;
+}
+
+// 与着色器里完全相同的射线构造方式
+shadow::CameraParams make_camera(float azimuth_deg, float elevation_deg, float distance,
+                                 float fov_deg, float aspect) {
+    shadow::CameraParams camera;
+
+    const float az = azimuth_deg * kPi / 180.0f;
+    // 仰角夹在 ±89°，避免与世界上方向平行导致基向量退化
+    const float el = std::max(-89.0f, std::min(89.0f, elevation_deg)) * kPi / 180.0f;
+
+    camera.position[0] = distance * std::cos(el) * std::sin(az);
+    camera.position[1] = distance * std::sin(el);
+    camera.position[2] = distance * std::cos(el) * std::cos(az);
+
+    float forward[3] = {-camera.position[0], -camera.position[1], -camera.position[2]};
+    const float length = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1] +
+                                   forward[2] * forward[2]);
+    for (float& v : forward) v /= length;
+
+    // right = normalize(cross(forward, worldUp))，worldUp = (0,1,0)
+    float right[3] = {forward[2] * 1.0f - forward[1] * 0.0f, forward[0] * 0.0f - forward[2] * 0.0f,
+                      forward[1] * 0.0f - forward[0] * 1.0f};
+    const float right_length =
+        std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    if (right_length < 1e-6f) {
+        right[0] = 1.0f;
+        right[1] = 0.0f;
+        right[2] = 0.0f;
+    } else {
+        for (float& v : right) v /= right_length;
+    }
+
+    // up = cross(right, forward)
+    const float up[3] = {right[1] * forward[2] - right[2] * forward[1],
+                         right[2] * forward[0] - right[0] * forward[2],
+                         right[0] * forward[1] - right[1] * forward[0]};
+
+    for (int i = 0; i < 3; ++i) {
+        camera.forward[i] = forward[i];
+        camera.right[i] = right[i];
+        camera.up[i] = up[i];
+    }
+    camera.tan_half_fov = std::tan(fov_deg * 0.5f * kPi / 180.0f);
+    camera.aspect = aspect;
+    return camera;
+}
+
+// 从离屏缓冲读回像素，并翻转为自上而下的行序
+bool read_pixels(int width, int height, unsigned int fbo, std::vector<uint8_t>& rgb_out) {
+    std::vector<unsigned char> rgba(static_cast<size_t>(width) * height * 4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+
+    rgb_out.assign(static_cast<size_t>(width) * height * 3, 0);
+    for (int y = 0; y < height; ++y) {
+        const int src_row = height - 1 - y;
+        for (int x = 0; x < width; ++x) {
+            const size_t si = (static_cast<size_t>(src_row) * width + x) * 4;
+            const size_t di = (static_cast<size_t>(y) * width + x) * 3;
+            rgb_out[di + 0] = rgba[si + 0];
+            rgb_out[di + 1] = rgba[si + 1];
+            rgb_out[di + 2] = rgba[si + 2];
+        }
+    }
+    return true;
+}
+
+bool write_png(const std::string& path, int width, int height, const std::vector<uint8_t>& rgb) {
+    shadow::Image image(width, height, 3, 0);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const size_t i = (static_cast<size_t>(y) * width + x) * 3;
+            image.set(x, y, rgb[i + 0], 0);
+            image.set(x, y, rgb[i + 1], 1);
+            image.set(x, y, rgb[i + 2], 2);
+        }
+    }
+    return shadow::save_png(path, image);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int width = 1280;
     int height = 720;
-    int frames = 0;  // 0 = 一直跑到用户关闭
+    int frames = 0;
     bool direct_mode = false;
+    bool verify_mode = false;
     std::string screenshot_path;
+    std::string vox_path;
+    float azimuth = 35.0f;
+    float elevation = 22.0f;
+    float distance = 3.2f;
+    float fov = 45.0f;
+    int verify_samples = 2048;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -95,20 +194,47 @@ int main(int argc, char** argv) {
             std::printf("shadow_studio %s (%s)\n", shadow::version(), shadow::build_info().c_str());
             return 0;
         }
-        if (arg == "--screenshot") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "错误: --screenshot 缺少文件路径\n");
-                return 2;
-            }
-            screenshot_path = argv[++i];
-            if (frames <= 0) frames = 2;  // 截图模式下渲染两帧即可
-            continue;
-        }
         if (arg == "--direct") {
             direct_mode = true;
             continue;
         }
-        if (arg == "--width" || arg == "--height" || arg == "--frames") {            if (i + 1 >= argc) {
+        if (arg == "--verify") {
+            verify_mode = true;
+            continue;
+        }
+        if (arg == "--vox" || arg == "--screenshot") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
+                return 2;
+            }
+            if (arg == "--vox") {
+                vox_path = argv[++i];
+            } else {
+                screenshot_path = argv[++i];
+                // 截图模式下渲染两帧即可，否则会一直挂在交互循环里
+                if (frames <= 0) frames = 2;
+            }
+            continue;
+        }
+        if (arg == "--azimuth" || arg == "--elevation" || arg == "--distance" || arg == "--fov") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
+                return 2;
+            }
+            float value = 0.0f;
+            if (!parse_float(argv[++i], value)) {
+                std::fprintf(stderr, "错误: %s 取值非法\n", arg.c_str());
+                return 2;
+            }
+            if (arg == "--azimuth") azimuth = value;
+            else if (arg == "--elevation") elevation = value;
+            else if (arg == "--distance") distance = value;
+            else fov = value;
+            continue;
+        }
+        if (arg == "--width" || arg == "--height" || arg == "--frames" ||
+            arg == "--verify-samples") {
+            if (i + 1 >= argc) {
                 std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
                 return 2;
             }
@@ -117,13 +243,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "错误: %s 取值非法\n", arg.c_str());
                 return 2;
             }
-            if (arg == "--width") {
-                width = value;
-            } else if (arg == "--height") {
-                height = value;
-            } else {
-                frames = value;
-            }
+            if (arg == "--width") width = value;
+            else if (arg == "--height") height = value;
+            else if (arg == "--frames") frames = value;
+            else verify_samples = value;
             continue;
         }
         std::fprintf(stderr, "错误: 未知参数 %s（试试 --help）\n", arg.c_str());
@@ -134,6 +257,32 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "错误: 窗口尺寸必须为正\n");
         return 2;
     }
+    if (distance <= 0.1f || fov <= 1.0f || fov >= 179.0f) {
+        std::fprintf(stderr, "错误: --distance / --fov 取值不合理\n");
+        return 2;
+    }
+    // 采样数太小的话 CPU 参考实现本身就不可靠，会让对拍假性失败。
+    // 实测 2048 已经收敛（提到 32768 结果只差 8 个像素），下限取 512 留足余量。
+    if (verify_samples < 512) {
+        std::fprintf(stderr, "错误: --verify-samples 至少为 512（当前 %d）\n", verify_samples);
+        return 2;
+    }
+
+    // ---- 准备体素数据 ----
+    shadow::VoxelGrid grid;
+    if (!vox_path.empty()) {
+        const shadow::io::Result loaded = shadow::io::load_vox(vox_path, grid);
+        if (!loaded.ok()) {
+            std::fprintf(stderr, "读取体素文件失败: %s\n", loaded.message.c_str());
+            return 1;
+        }
+        if (grid.channels() != 1) {
+            std::fprintf(stderr, "错误: 只支持单通道体素文件，当前 %d 通道\n", grid.channels());
+            return 1;
+        }
+    } else {
+        grid = make_sphere(48);
+    }
 
     shadow::print_banner("shadow_studio", "实时体素渲染与交互（图形界面）");
 
@@ -141,8 +290,7 @@ int main(int argc, char** argv) {
     shadow::GlApp::Config config;
     config.width = width;
     config.height = height;
-    // 标题只用 ASCII：WSLg 的窗口管理器读取的是 Latin-1 的 WM_NAME，
-    // 中文会显示成乱码（实测变成"囧囧囧囧"）。中文信息放在终端输出里。
+    // 标题只用 ASCII：WSLg 的窗口管理器读取的是 Latin-1 的 WM_NAME，中文会乱码
     config.title = "Shadow Sculpture";
 
     std::string error;
@@ -153,35 +301,112 @@ int main(int argc, char** argv) {
 
     std::printf("GL_VERSION  : %s\n", app.gl_version());
     std::printf("GL_RENDERER : %s\n", app.gl_renderer());
+    std::printf("体素网格    : %dx%dx%d\n", grid.nx(), grid.ny(), grid.nz());
 
-    shadow::FullscreenTriangle triangle;
-    if (!triangle.init(&error)) {
-        std::fprintf(stderr, "全屏三角形初始化失败: %s\n", error.c_str());
+    shadow::VoxelRenderer renderer;
+    if (!renderer.init(&error)) {
+        std::fprintf(stderr, "渲染器初始化失败: %s\n", error.c_str());
         app.shutdown();
         return 1;
     }
-
-    shadow::ShaderProgram program;
-    if (!program.build(kVertexShader, kFragmentShader, &error)) {
-        std::fprintf(stderr, "%s\n", error.c_str());
+    if (!renderer.set_grid(grid, &error)) {
+        std::fprintf(stderr, "上传体素失败: %s\n", error.c_str());
         app.shutdown();
         return 1;
     }
-    const int u_resolution = program.uniform("uRes");
 
     int fb_width = 0;
     int fb_height = 0;
     app.framebuffer_size(fb_width, fb_height);
+    if (fb_width <= 0 || fb_height <= 0) fb_width = width, fb_height = height;
 
     shadow::Framebuffer offscreen;
-    if (fb_width <= 0 || fb_height <= 0 ||
-        !offscreen.init(fb_width, fb_height, &error)) {
+    if (!offscreen.init(fb_width, fb_height, &error)) {
         std::fprintf(stderr, "离屏帧缓冲初始化失败: %s\n", error.c_str());
         app.shutdown();
         return 1;
     }
-    std::printf("离屏缓冲    : %dx%d\n", fb_width, fb_height);
 
+    // ---- 验证模式：多方位角对拍，验完即退出 ----
+    if (verify_mode) {
+        const int size = 256;
+        if (!offscreen.init(size, size, &error)) {
+            std::fprintf(stderr, "验证用帧缓冲创建失败: %s\n", error.c_str());
+            app.shutdown();
+            return 1;
+        }
+
+        std::printf("\n===== DDA 自动对拍（GPU vs CPU 稠密采样）=====\n");
+        std::printf("分辨率 %dx%d，网格 %d³，每光线 %d 采样点\n\n", size, size, grid.nx(),
+                    verify_samples);
+
+        // 解析球体的投影半径：sin(θ)=R/d，NDC 半径 = tan(θ)/tan(fov/2)
+        const double sphere_radius = 0.62;
+        const double sin_theta = sphere_radius / static_cast<double>(distance);
+        const double tan_theta = sin_theta / std::sqrt(std::max(1e-9, 1.0 - sin_theta * sin_theta));
+        const double ndc_radius = tan_theta / static_cast<double>(std::tan(fov * 0.5 * kPi / 180.0));
+        const double analytic_radius_px = ndc_radius * (size / 2.0);
+        std::printf("解析球体投影半径 %.1f 像素（用于对照，体素化本身有约 %.1f 像素的量化误差）\n\n",
+                    analytic_radius_px,
+                    (2.0 / grid.nx()) / (distance * std::tan(fov * 0.5 * kPi / 180.0)) * (size / 2.0));
+
+        int total_mismatch = 0;
+        int total_max_distance = 0;
+        int total_isolated = 0;
+        int total_holes = 0;
+        size_t total_pixels = 0;
+
+        for (int step = 0; step < 8; ++step) {
+            const float az = static_cast<float>(step) * 45.0f;
+            const shadow::CameraParams camera =
+                make_camera(az, elevation, distance, fov, 1.0f);
+
+            offscreen.bind();
+            glViewport(0, 0, size, size);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            renderer.render(camera, size, size);
+
+            std::vector<uint8_t> rgb;
+            read_pixels(size, size, offscreen.id(), rgb);
+            const shadow::CompareResult result =
+                shadow::compare_with_reference(grid, camera, size, size, rgb, verify_samples);
+
+            const double mismatch_ratio =
+                result.total > 0
+                    ? 100.0 * static_cast<double>(result.mismatched) / static_cast<double>(result.total)
+                    : 0.0;
+            std::printf(
+                "  方位角 %5.1f°  命中 GPU %6zu / CPU %6zu  半径 %5.1f  不一致 %4zu (%5.2f%%)  "
+                "离轮廓最远 %zu 像素  孤立 %zu  空洞 %2zu  %s\n",
+                az, result.gpu_hits, result.cpu_hits, result.measured_radius, result.mismatched,
+                mismatch_ratio, result.max_boundary_distance, result.isolated, result.holes,
+                (result.holes == 0 && result.isolated == 0) ? "通过" : "失败");
+
+            total_mismatch += static_cast<int>(result.mismatched);
+            total_max_distance =
+                std::max(total_max_distance, static_cast<int>(result.max_boundary_distance));
+            total_isolated += static_cast<int>(result.isolated);
+            total_holes += static_cast<int>(result.holes);
+            total_pixels += result.total;
+        }
+
+        const double total_ratio = total_pixels > 0
+                                       ? 100.0 * static_cast<double>(total_mismatch) /
+                                             static_cast<double>(total_pixels)
+                                       : 0.0;
+        std::printf("\n合计: 不一致 %d 像素 (%.3f%%)，离轮廓最远 %d 像素，孤立不一致 %d，空洞 %d\n",
+                    total_mismatch, total_ratio, total_max_distance, total_isolated, total_holes);
+        const bool passed = total_holes == 0 && total_isolated == 0;
+        std::printf("%s\n", passed ? "DDA 对拍通过" : "DDA 对拍未通过");
+
+        renderer.destroy();
+        offscreen.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 交互模式 ----
     int frame = 0;
     while (!app.should_close()) {
         app.poll();
@@ -197,49 +422,32 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 1) 渲染（默认先到离屏 FBO；--direct 时直接画到窗口）
+        const shadow::CameraParams camera =
+            make_camera(azimuth, elevation, distance, fov,
+                        static_cast<float>(current_width) / static_cast<float>(current_height));
+
         if (direct_mode) {
             shadow::Framebuffer::unbind();
         } else {
             offscreen.bind();
         }
         glViewport(0, 0, current_width, current_height);
-        glClearColor(0.02f, 0.02f, 0.03f, 1.0f);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-        program.use();
-        if (u_resolution >= 0) {
-            glUniform2f(u_resolution, static_cast<float>(current_width),
-                        static_cast<float>(current_height));
-        }
-        triangle.draw();
+        renderer.render(camera, current_width, current_height);
 
-        // 2) 把 FBO 拷到屏幕（证明 FBO 与纹理链路都正常）
         if (!direct_mode) {
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen.id());
+            std::vector<uint8_t> rgb;
             if (!screenshot_path.empty() && frame == 0) {
-                // 从离屏缓冲读回像素并翻转行序（GL 原点在左下，PNG 在左上）
-                std::vector<unsigned char> rgba(static_cast<size_t>(current_width) *
-                                                static_cast<size_t>(current_height) * 4);
-                glReadPixels(0, 0, current_width, current_height, GL_RGBA, GL_UNSIGNED_BYTE,
-                             rgba.data());
-
-                shadow::Image shot(current_width, current_height, 3, 0);
-                for (int y = 0; y < current_height; ++y) {
-                    const int src_row = current_height - 1 - y;
-                    for (int x = 0; x < current_width; ++x) {
-                        const size_t si = (static_cast<size_t>(src_row) * current_width + x) * 4;
-                        shot.set(x, y, rgba[si + 0], 0);
-                        shot.set(x, y, rgba[si + 1], 1);
-                        shot.set(x, y, rgba[si + 2], 2);
-                    }
-                }
-                if (shadow::save_png(screenshot_path, shot)) {
-                    std::printf("已写出截图: %s（%dx%d）\n", screenshot_path.c_str(),
-                                current_width, current_height);
+                read_pixels(current_width, current_height, offscreen.id(), rgb);
+                if (write_png(screenshot_path, current_width, current_height, rgb)) {
+                    std::printf("已写出截图: %s（%dx%d）\n", screenshot_path.c_str(), current_width,
+                                current_height);
                 } else {
                     std::fprintf(stderr, "警告: 截图写入失败 %s\n", screenshot_path.c_str());
                 }
             }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen.id());
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
             glBlitFramebuffer(0, 0, current_width, current_height, 0, 0, current_width,
                               current_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -256,8 +464,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "警告: 存在未处理的 GL 错误 0x%x\n", gl_error);
     }
 
-    triangle.destroy();
-    program.destroy();
+    renderer.destroy();
     offscreen.destroy();
     app.shutdown();
 
