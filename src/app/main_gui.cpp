@@ -141,7 +141,9 @@ int main(int argc, char** argv) {
     shadow::GlApp::Config config;
     config.width = width;
     config.height = height;
-    config.title = "光影雕塑 / Shadow Sculpture";
+    // 标题只用 ASCII：WSLg 的窗口管理器读取的是 Latin-1 的 WM_NAME，
+    // 中文会显示成乱码（实测变成"囧囧囧囧"）。中文信息放在终端输出里。
+    config.title = "Shadow Sculpture";
 
     std::string error;
     if (!app.init(config, &error)) {
