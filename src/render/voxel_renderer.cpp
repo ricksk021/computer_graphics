@@ -150,6 +150,7 @@ uniform int   uSoftSamples;  // 软阴影样本数；<= 0 表示硬阴影
 uniform float uLightRadius;  // 光源圆盘半径
 uniform int   uAoSamples;    // AO 采样数；<= 0 表示关闭
 uniform float uAoRadius;     // AO 短射线长度
+uniform vec3  uLightPower;   // 三盏灯的强度（0..1），演示时逐个点亮
 
 // 前向声明：定义在 safe_div 之后（GLSL 330 支持函数原型）
 bool occluded(vec3 ro, vec3 rd, ivec3 n, float max_t);
@@ -225,12 +226,14 @@ vec3 shade_wall(int axis, vec3 p) {
     float shadowed = wall_shadow(p, light_dir, n3);
     float lit = 1.0 - shadowed;
 
+    // 灯的强度：0 时墙面只剩环境光，影子也就看不出来（演示里"灯亮起、图浮现"就靠它）
+    float power = (axis == 0) ? uLightPower.x : ((axis == 1) ? uLightPower.y : uLightPower.z);
+
     // 墙面/地面的微弱纵向明暗，给房间一点体积感
     float ambient = 0.26 + 0.14 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 base = (axis == 1) ? vec3(0.72, 0.70, 0.66) : vec3(0.86, 0.84, 0.80);
 
-    // 全暗时只剩 ambient*0.42；全亮时是 ambient+0.55；中间按 lit 线性插值
-    return base * (ambient * 0.42 + lit * (ambient * 0.58 + 0.55));
+    return base * (ambient * 0.42 + power * lit * (ambient * 0.58 + 0.55));
 }
 
 // 除零保护：分量为 0 时返回一个极大的值，保证该轴永远不会被选中
@@ -612,6 +615,12 @@ void VoxelRenderer::set_ao(float radius, int samples) {
     ao_samples_ = samples;
 }
 
+void VoxelRenderer::set_light_power(float x, float y, float z) {
+    light_power_[0] = x;
+    light_power_[1] = y;
+    light_power_[2] = z;
+}
+
 void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary,
                                   const float* direction) {
     if (!ready() || shadow_program_.id() == 0 || width <= 0 || height <= 0) return;
@@ -765,6 +774,8 @@ void VoxelRenderer::render(const CameraParams& camera, int width, int height, in
     glUniform1f(program_.uniform("uLightRadius"), light_radius_);
     glUniform1i(program_.uniform("uAoSamples"), ao_samples_);
     glUniform1f(program_.uniform("uAoRadius"), ao_radius_);
+    glUniform3f(program_.uniform("uLightPower"), light_power_[0], light_power_[1],
+                light_power_[2]);
 
     // 三盏灯的方向（从墙指向光源）。默认严格轴向，与求解器的正交投影一致；
     // 拖灯时加入横向分量，影子随之连续变形。

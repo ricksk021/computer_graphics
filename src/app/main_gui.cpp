@@ -16,11 +16,17 @@
 #include "render/voxel_renderer.h"
 #include "solver/projector.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -389,6 +395,10 @@ int main(int argc, char** argv) {
     bool verify_soft = false;
     bool verify_tonemap = false;
     bool verify_demo = false;
+    bool demo_mode = false;
+    double demo_seconds = 8.0;
+    std::string record_dir;
+    int record_fps = 30;
     std::string target_path;
     int tonemap_on = 1;
     float exposure = 1.0f;
@@ -446,6 +456,38 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-demo") {
             verify_demo = true;
+            continue;
+        }
+        if (arg == "--demo") {
+            demo_mode = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                float seconds = 0.0f;
+                if (parse_float(argv[++i], seconds) && seconds > 0.5f && seconds <= 60.0f) {
+                    demo_seconds = seconds;
+                } else {
+                    std::fprintf(stderr, "错误: --demo 的秒数取值非法\n");
+                    return 2;
+                }
+            }
+            continue;
+        }
+        if (arg == "--record") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --record 缺少目录\n");
+                return 2;
+            }
+            record_dir = argv[++i];
+            continue;
+        }
+        if (arg == "--record-fps") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --record-fps 缺少取值\n");
+                return 2;
+            }
+            if (!parse_int(argv[++i], record_fps) || record_fps < 5 || record_fps > 120) {
+                std::fprintf(stderr, "错误: --record-fps 取值非法（5..120）\n");
+                return 2;
+            }
             continue;
         }
         if (arg == "--target") {
@@ -1352,6 +1394,41 @@ int main(int argc, char** argv) {
     std::printf("\n交互：左键拖动转相机 / 右键拖动移动当前灯 / 滚轮缩放\n");
     std::printf("      1/2/3 = 正视图(X/Y/Z)，4 = 自由环绕，0 或 ESC = 舞台，R 复位，Tab 换灯\n");
 
+    // 演示动画：三盏灯依次亮起，三张图依次浮现
+    const auto demo_begin = std::chrono::steady_clock::now();
+    auto ramp = [](double t, double t0, double t1) -> float {
+        if (t <= t0) return 0.0f;
+        if (t >= t1) return 1.0f;
+        const double u = (t - t0) / (t1 - t0);
+        return static_cast<float>(u * u * (3.0 - 2.0 * u));  // smoothstep
+    };
+    if (demo_mode) {
+        std::printf("\n演示动画开始：%.1f 秒，三盏灯依次点亮\n", demo_seconds);
+        interaction.view_mode = 0;
+    }
+    if (!record_dir.empty()) {
+        if (!demo_mode) {
+            std::fprintf(stderr, "错误: --record 需要配合 --demo 使用\n");
+            post.destroy();
+            renderer.destroy();
+            offscreen.destroy();
+            app.shutdown();
+            return 2;
+        }
+        std::error_code ec;
+        fs::create_directories(record_dir, ec);
+        if (!fs::exists(record_dir)) {
+            std::fprintf(stderr, "错误: 无法创建录制目录 %s\n", record_dir.c_str());
+            post.destroy();
+            renderer.destroy();
+            offscreen.destroy();
+            app.shutdown();
+            return 1;
+        }
+        std::printf("逐帧录制到 %s，%d FPS，共约 %d 帧\n", record_dir.c_str(), record_fps,
+                    static_cast<int>(demo_seconds * record_fps));
+    }
+
     int frame = 0;
     while (!app.should_close()) {
         app.poll();
@@ -1369,6 +1446,31 @@ int main(int argc, char** argv) {
 
         const int mode = interaction.view_mode;
         const bool ortho_view = (mode >= 1 && mode <= 3);
+
+        if (demo_mode) {
+            // 时间轴：0.6s 前全暗 → X 灯 2.0s 亮起 → Z 灯 3.4s → 地面灯 4.8s → 之后缓慢环绕
+            // 录制时用帧号驱动时间（而不是墙钟），保证逐帧确定、不受掉帧影响
+            double elapsed = 0.0;
+            if (!record_dir.empty()) {
+                elapsed = static_cast<double>(frame) / static_cast<double>(record_fps);
+            } else {
+                elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                        demo_begin)
+                              .count();
+            }
+            const float px = ramp(elapsed, 0.6, 2.0);
+            const float pz = ramp(elapsed, 2.0, 3.4);
+            const float py = ramp(elapsed, 3.4, 4.8);
+            renderer.set_light_power(px, py, pz);
+            // 全部点亮后相机缓慢环绕，给镜头一点呼吸感
+            const double drift = std::clamp((elapsed - 4.8) / 3.2, 0.0, 1.0);
+            interaction.azimuth = 225.0f + static_cast<float>(drift) * 10.0f;
+
+            if (elapsed >= demo_seconds) {
+                std::printf("演示动画结束\n");
+                break;
+            }
+        }
 
         if (direct_mode) {
             shadow::Framebuffer::unbind();
@@ -1411,13 +1513,22 @@ int main(int argc, char** argv) {
             }
 
             std::vector<uint8_t> rgb;
-            if (!screenshot_path.empty() && frame == 0) {
+            if ((!screenshot_path.empty() && frame == 0) || !record_dir.empty()) {
                 read_pixels(current_width, current_height, offscreen.id(), rgb);
+            }
+            if (!screenshot_path.empty() && frame == 0) {
                 if (write_png(screenshot_path, current_width, current_height, rgb)) {
                     std::printf("已写出截图: %s（%dx%d）\n", screenshot_path.c_str(), current_width,
                                 current_height);
                 } else {
                     std::fprintf(stderr, "警告: 截图写入失败 %s\n", screenshot_path.c_str());
+                }
+            }
+            if (!record_dir.empty()) {
+                char name[512];
+                std::snprintf(name, sizeof(name), "%s/frame_%04d.png", record_dir.c_str(), frame);
+                if (!write_png(name, current_width, current_height, rgb)) {
+                    std::fprintf(stderr, "警告: 录制帧写入失败 %s\n", name);
                 }
             }
             glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen.id());
@@ -1435,6 +1546,13 @@ int main(int argc, char** argv) {
     const unsigned int gl_error = glGetError();
     if (gl_error != GL_NO_ERROR) {
         std::fprintf(stderr, "警告: 存在未处理的 GL 错误 0x%x\n", gl_error);
+    }
+
+    if (demo_mode && frame > 0) {
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - demo_begin).count();
+        std::printf("共渲染 %d 帧，用时 %.2f 秒，平均帧率 %.1f FPS\n", frame, elapsed,
+                    frame / (elapsed > 1e-6 ? elapsed : 1.0));
     }
 
     renderer.destroy();

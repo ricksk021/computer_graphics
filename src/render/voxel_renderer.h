@@ -46,6 +46,9 @@ public:
     int soft_samples() const { return soft_samples_; }
     float light_radius() const { return light_radius_; }
 
+    // 三盏灯的强度（0..1）。演示时逐个点亮：灯关着时墙面只剩环境光、影子不可见。
+    void set_light_power(float x, float y, float z);
+
     // 正交影子图：渲染"视图 axis 上的影子"到当前帧缓冲（不经过相机）。
     // 像素 (i,j) 与 CPU 投影器的采样规则严格一致：像素中心映射回体素索引后沿轴查找。
     // 这是 S2.4 交叉验证的核心——GPU 结果必须与 CPU 求解器的三视图逐像素相同。
@@ -86,6 +89,8 @@ private:
     int soft_samples_ = 0;   // 默认关闭 = 硬阴影
     float ao_radius_ = 0.25f;
     int ao_samples_ = 0;     // 默认关闭
+
+    float light_power_[3] = {1.0f, 1.0f, 1.0f};
 };
 
 }  // namespace shadow
