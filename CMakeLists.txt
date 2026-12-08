@@ -84,7 +84,11 @@ add_executable(shadow_solver src/cli/main_cli.cpp)
 target_link_libraries(shadow_solver PRIVATE shadow_core)
 
 # ---------------------------------------------------------------- 图形界面
-add_executable(shadow_studio src/app/main_gui.cpp)
+# GL 相关代码只出现在这个目标里：shadow_core 保持不依赖 OpenGL，
+# 这样命令行工具（求解器、测试）在无 GPU / 无显示的机器上照样能跑。
+add_executable(shadow_studio
+    src/app/main_gui.cpp
+    src/render/gl_app.cpp)
 target_link_libraries(shadow_studio PRIVATE shadow_core)
 
 # ---------------------------------------------------------------- OpenGL 依赖
