@@ -4,6 +4,7 @@
 #include "core/png.h"
 #include "core/target_gen.h"
 #include "core/version.h"
+#include "solver/multires.h"
 #include "solver/optimizer.h"
 #include "solver/solver.h"
 
@@ -38,6 +39,9 @@ void print_usage() {
     std::printf("  --res <整数>      网格边长（默认 64）\n");
     std::printf("  --sweeps <整数>   每次重启最多扫描多少遍（默认 64）\n");
     std::printf("  --restarts <整数> 最多重启几次（默认 8）\n");
+    std::printf("  --multires <整数> 启用多分辨率：从该分辨率逐级翻倍到 --res\n");
+    std::printf("                    （例如 --multires 8 --res 64 表示 8→16→32→64）\n");
+    std::printf("  --replicate       上采样时按比例复制（默认随机分裂，复制会导致细层卡死）\n");
     std::printf("  --seed <整数>     随机种子（默认 0）\n");
     std::printf("  --out <文件>      输出的 .vox 文件（默认 out.vox）\n");
     std::printf("  --csv <文件>      输出收敛曲线 CSV（可选）\n");
@@ -206,6 +210,10 @@ int cmd_solve(int argc, char** argv) {
     int res = 64;
     int sweeps = 64;
     int restarts = 8;
+    int multires = 0;
+    bool replicate = false;
+    bool sweeps_given = false;
+    bool restarts_given = false;
     unsigned long seed = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -235,12 +243,22 @@ int cmd_solve(int argc, char** argv) {
                 std::fprintf(stderr, "错误: --sweeps 取值非法: %s\n", value.c_str());
                 return 2;
             }
+            sweeps_given = true;
         } else if (arg == "--restarts") {
             if (!take_value(argc, argv, i, "--restarts", value)) return 2;
             if (!parse_int(value, restarts) || restarts <= 0) {
                 std::fprintf(stderr, "错误: --restarts 取值非法: %s\n", value.c_str());
                 return 2;
             }
+            restarts_given = true;
+        } else if (arg == "--multires") {
+            if (!take_value(argc, argv, i, "--multires", value)) return 2;
+            if (!parse_int(value, multires) || multires <= 0 || multires > 512) {
+                std::fprintf(stderr, "错误: --multires 取值非法（1..512）: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--replicate") {
+            replicate = true;
         } else if (arg == "--seed") {
             if (!take_value(argc, argv, i, "--seed", value)) return 2;
             if (!parse_ulong(value, seed)) {
@@ -276,12 +294,46 @@ int cmd_solve(int argc, char** argv) {
 
     shadow::Solver solver;
     std::string error;
-    if (!solver.setup(res, res, res, axes, targets, &error)) {
-        std::fprintf(stderr, "求解器初始化失败: %s\n", error.c_str());
+
+    if (multires > 0 && (multires > res || res % multires != 0)) {
+        std::fprintf(stderr, "错误: --multires 必须能整除 --res 且不大于它（%d vs %d）\n", multires,
+                     res);
+        return 2;
+    }
+
+    // 多分辨率下这两个值是"最粗一层"的预算，会逐层右移；单层时就是全部预算。
+    // 若用户没有显式指定，则给金字塔一套更合适的默认值（实测 8/64 时细层预算
+    // 衰减到 1 次重启，质量明显不足）。
+    if (multires > 0) {
+        if (!restarts_given) restarts = 32;
+        if (!sweeps_given) sweeps = 64;
+    }
+
+    shadow::MultiresOptions mopt;
+    mopt.start_res = multires > 0 ? multires : res;
+    mopt.final_res = res;
+    mopt.random_split = !replicate;
+    mopt.seed = static_cast<uint32_t>(seed);
+    mopt.base_restarts = restarts;
+    mopt.base_sweeps = sweeps;
+
+    std::printf("求解: %s\n", target_path.c_str());
+    std::printf("  网格 %d³，视图 %zu，目标图 %dx%d\n", res, targets.count(), targets.width(),
+                targets.height());
+    if (multires > 0) {
+        std::printf("  多分辨率: %d → %d，%s，最粗层预算 %d 次重启 × %d 遍\n", multires, res,
+                    replicate ? "复制上采样" : "随机分裂上采样", restarts, sweeps);
+    }
+
+    const shadow::MultiresOutcome outcome = shadow::solve_multires(axes, targets, mopt);
+    if (!outcome.ok) {
+        std::fprintf(stderr, "求解失败: %s\n", outcome.error.c_str());
         return 1;
     }
-    for (size_t k = 0; k < solver.view_count(); ++k) {
-        const size_t empty = solver.projector().empty_footprint_count(k);
+    const shadow::Solver& final_solver = outcome.solver;
+
+    for (size_t k = 0; k < final_solver.view_count(); ++k) {
+        const size_t empty = final_solver.projector().empty_footprint_count(k);
         if (empty > 0) {
             std::fprintf(stderr,
                          "警告: 视图 %zu 有 %zu 个体素足迹为空（目标图分辨率低于网格），"
@@ -290,53 +342,48 @@ int cmd_solve(int argc, char** argv) {
         }
     }
 
-    shadow::OptimizeOptions options;
-    options.max_sweeps_per_restart = sweeps;
-    options.max_restarts = restarts;
-    options.seed = static_cast<uint32_t>(seed);
-
-    std::printf("求解: %s\n", target_path.c_str());
-    std::printf("  网格 %d³，视图 %zu，目标图 %dx%d\n", res, targets.count(), targets.width(),
-                targets.height());
-
-    const auto started = std::chrono::steady_clock::now();
-    shadow::Optimizer optimizer(solver);
-    const shadow::OptimizeResult result = optimizer.run(options);
-    const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-
     const double pixels = static_cast<double>(targets.count()) * targets.width() * targets.height();
-    const double error_ratio = pixels > 0 ? static_cast<double>(result.best_energy) / pixels : 0.0;
 
-    std::printf("  初始能量 %lld（误差 %.2f%%）\n", (long long)result.initial_energy,
-                100.0 * static_cast<double>(result.initial_energy) / pixels);
-    std::printf("  最终能量 %lld（误差 %.2f%%）\n", (long long)result.best_energy,
-                100.0 * error_ratio);
-    std::printf("  重启 %d 次，扫描 %d 遍，翻转 %lld 次，耗时 %.2f 秒\n", result.restarts_executed,
-                result.sweeps, result.flips, seconds);
-    std::printf("  占据体素 %zu / %zu\n", solver.occupied_count(), solver.voxel_count());
+    for (const auto& level : outcome.levels) {
+        std::printf("  %2d³: 上采样后 %lld → 优化后 %lld（误差 %.2f%%），扫描 %d 遍，%.2f 秒\n",
+                    level.res, (long long)level.energy_before, (long long)level.energy_after,
+                    pixels > 0 ? 100.0 * static_cast<double>(level.energy_after) / pixels : 0.0,
+                    level.optimize.sweeps, level.seconds);
+    }
 
-    for (size_t k = 0; k < solver.view_count(); ++k) {
+    const shadow::MultiresLevel& last = outcome.levels.back();
+    const int64_t initial_energy = outcome.levels.front().energy_before;
+    const int64_t best_energy = last.energy_after;
+
+    std::printf("  初始能量 %lld（误差 %.2f%%）\n", (long long)initial_energy,
+                pixels > 0 ? 100.0 * static_cast<double>(initial_energy) / pixels : 0.0);
+    std::printf("  最终能量 %lld（误差 %.2f%%）\n", (long long)best_energy,
+                pixels > 0 ? 100.0 * static_cast<double>(best_energy) / pixels : 0.0);
+    std::printf("  总耗时 %.2f 秒，占据体素 %zu / %zu\n", outcome.seconds,
+                final_solver.occupied_count(), final_solver.voxel_count());
+
+    for (size_t k = 0; k < final_solver.view_count(); ++k) {
         // 覆盖率对比是判断"结果是否合理"的第一手数据：
         // 若两者差距很大，说明影子形状本身就错了，而不是边缘细节问题。
         size_t target_on = 0;
         for (size_t p = 0; p < static_cast<size_t>(targets.width()) * targets.height(); ++p) {
-            if (solver.target(k, p)) ++target_on;
+            if (final_solver.target(k, p)) ++target_on;
         }
         size_t shadow_on = 0;
-        for (size_t p = 0; p < static_cast<size_t>(solver.image_width()) * solver.image_height();
+        for (size_t p = 0;
+             p < static_cast<size_t>(final_solver.image_width()) * final_solver.image_height();
              ++p) {
-            if (solver.shadow(k, p)) ++shadow_on;
+            if (final_solver.shadow(k, p)) ++shadow_on;
         }
         const double total = static_cast<double>(targets.width()) * targets.height();
         std::printf("  视图 %zu: 目标覆盖 %.1f%%，影子覆盖 %.1f%%，错配 %zu / %zu\n", k,
                     100.0 * static_cast<double>(target_on) / total,
-                    100.0 * static_cast<double>(shadow_on) / total, solver.view_error(k),
+                    100.0 * static_cast<double>(shadow_on) / total, final_solver.view_error(k),
                     static_cast<size_t>(targets.width()) * targets.height());
     }
 
     shadow::VoxelGrid grid;
-    solver.to_voxel_grid(grid);
+    final_solver.to_voxel_grid(grid);
     const shadow::io::Result saved = shadow::io::save_vox(out_path, grid);
     if (!saved.ok()) {
         std::fprintf(stderr, "保存体素文件失败: %s\n", saved.message.c_str());
@@ -350,12 +397,16 @@ int cmd_solve(int argc, char** argv) {
             std::fprintf(stderr, "无法写入 CSV: %s\n", csv_path.c_str());
             return 1;
         }
-        std::fprintf(f, "# res=%d views=%zu image=%dx%d seed=%lu sweeps=%d restarts=%d\n", res,
-                     targets.count(), targets.width(), targets.height(), seed, sweeps, restarts);
-        std::fprintf(f, "sweep,restart,energy,error_ratio\n");
-        for (const auto& sample : result.curve) {
-            std::fprintf(f, "%d,%d,%lld,%.6f\n", sample.sweep, sample.restart,
-                         (long long)sample.energy, static_cast<double>(sample.energy) / pixels);
+        std::fprintf(f, "# views=%zu image=%dx%d seed=%lu multires=%d res=%d sweeps=%d restarts=%d\n",
+                     targets.count(), targets.width(), targets.height(), seed, multires, res, sweeps,
+                     restarts);
+        std::fprintf(f, "res,sweep,restart,energy,error_ratio\n");
+        for (const auto& level : outcome.levels) {
+            for (const auto& sample : level.optimize.curve) {
+                std::fprintf(f, "%d,%d,%d,%lld,%.6f\n", level.res, sample.sweep, sample.restart,
+                             (long long)sample.energy,
+                             pixels > 0 ? static_cast<double>(sample.energy) / pixels : 0.0);
+            }
         }
         std::fclose(f);
         std::printf("已写出收敛曲线: %s\n", csv_path.c_str());
@@ -363,9 +414,9 @@ int cmd_solve(int argc, char** argv) {
 
     if (!preview_path.empty()) {
         std::vector<shadow::Image> shadows;
-        for (size_t k = 0; k < solver.view_count(); ++k) {
+        for (size_t k = 0; k < final_solver.view_count(); ++k) {
             shadow::Image img;
-            solver.shadow_to_image(k, img);
+            final_solver.shadow_to_image(k, img);
             shadows.push_back(std::move(img));
         }
         const shadow::Image sheet = make_comparison_sheet(targets, shadows);

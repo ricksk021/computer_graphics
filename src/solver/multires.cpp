@@ -1,0 +1,146 @@
+#include "solver/multires.h"
+
+#include <algorithm>
+#include <chrono>
+
+namespace shadow {
+namespace {
+
+// 每层预算：粗层多、细层少，按 2 的幂衰减
+int budget(int base, int level, int minimum) {
+    int value = base >> level;
+    return std::max(minimum, value);
+}
+}  // namespace
+
+std::vector<uint8_t> upsample_occupancy(const std::vector<uint8_t>& coarse, int coarse_res,
+                                        int fine_res, bool random_split, Rng& rng, bool* ok) {
+    if (ok) *ok = false;
+    if (coarse_res <= 0 || fine_res <= 0 || fine_res % coarse_res != 0) return {};
+
+    const int ratio = fine_res / coarse_res;
+    const size_t coarse_voxels =
+        static_cast<size_t>(coarse_res) * coarse_res * coarse_res;
+    if (coarse.size() != coarse_voxels) return {};
+
+    std::vector<uint8_t> fine(static_cast<size_t>(fine_res) * fine_res * fine_res, 0);
+
+    for (int fz = 0; fz < fine_res; ++fz) {
+        const int cz = fz / ratio;
+        for (int fy = 0; fy < fine_res; ++fy) {
+            const int cy = fy / ratio;
+            for (int fx = 0; fx < fine_res; ++fx) {
+                const int cx = fx / ratio;
+                const size_t cindex =
+                    (static_cast<size_t>(cz) * coarse_res + cy) * coarse_res + cx;
+                if (!coarse[cindex]) continue;
+
+                if (random_split) {
+                    // 以 1/2 概率保留，制造不规则性
+                    if ((rng.next() & 1u) == 0u) continue;
+                }
+                const size_t findex =
+                    (static_cast<size_t>(fz) * fine_res + fy) * fine_res + fx;
+                fine[findex] = 1;
+            }
+        }
+    }
+
+    if (ok) *ok = true;
+    return fine;
+}
+
+MultiresOutcome solve_multires(const std::vector<Axis>& axes, const TargetSet& targets,
+                               const MultiresOptions& options) {
+    MultiresOutcome outcome;
+    const auto started = std::chrono::steady_clock::now();
+
+    if (axes.empty() || targets.count() != axes.size()) {
+        outcome.error = "投影轴数量与目标图数量不一致";
+        return outcome;
+    }
+    if (options.final_res <= 0 || options.start_res <= 0) {
+        outcome.error = "分辨率必须为正";
+        return outcome;
+    }
+    if (options.final_res % options.start_res != 0) {
+        outcome.error = "最终分辨率必须是起始分辨率的整数倍";
+        return outcome;
+    }
+
+    // 逐级翻倍，直到最终分辨率
+    std::vector<int> schedule;
+    for (int r = options.start_res; r <= options.final_res; r *= 2) {
+        schedule.push_back(r);
+    }
+    if (schedule.empty() || schedule.back() != options.final_res) {
+        outcome.error = "起始分辨率无法通过逐次翻倍到达最终分辨率";
+        return outcome;
+    }
+
+    Rng rng(options.seed != 0 ? options.seed : 1u);
+    std::vector<uint8_t> previous_occupancy;
+
+    for (size_t level = 0; level < schedule.size(); ++level) {
+        const int res = schedule[level];
+
+        MultiresLevel info;
+        info.res = res;
+        const auto level_started = std::chrono::steady_clock::now();
+
+        Solver solver;
+        std::string err;
+        if (!solver.setup(res, res, res, axes, targets, &err)) {
+            outcome.error = "第 " + std::to_string(level) + " 层初始化失败: " + err;
+            return outcome;
+        }
+
+        if (level == 0) {
+            solver.reset(0);
+        } else {
+            bool upsample_ok = false;
+            std::vector<uint8_t> fine =
+                upsample_occupancy(previous_occupancy, schedule[level - 1], res,
+                                   options.random_split, rng, &upsample_ok);
+            if (!upsample_ok) {
+                outcome.error = "上采样失败";
+                return outcome;
+            }
+            if (!solver.set_occupancy(fine)) {
+                outcome.error = "设置上采样结果失败";
+                return outcome;
+            }
+        }
+
+        info.energy_before = solver.energy();
+
+        OptimizeOptions opt;
+        opt.max_restarts = budget(options.base_restarts, static_cast<int>(level), 1);
+        opt.max_sweeps_per_restart = budget(options.base_sweeps, static_cast<int>(level), 1);
+        // 每层用不同的种子，避免各层重复同一套扰动序列
+        opt.seed = static_cast<uint32_t>((options.seed != 0 ? options.seed : 1u) +
+                                         static_cast<uint32_t>(level) * 7919u);
+
+        Optimizer optimizer(solver);
+        info.optimize = optimizer.run(opt);
+        info.energy_after = solver.energy();
+        info.seconds = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - level_started)
+                           .count();
+
+        previous_occupancy = solver.occupancy();
+
+        if (level + 1 == schedule.size()) {
+            // 最后一层：把求解器移到结果里
+            outcome.solver = std::move(solver);
+        }
+        outcome.levels.push_back(std::move(info));
+    }
+
+    outcome.ok = true;
+    outcome.seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    return outcome;
+}
+
+}  // namespace shadow
