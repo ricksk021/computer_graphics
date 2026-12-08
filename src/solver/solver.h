@@ -51,10 +51,38 @@ public:
     // 把占据状态重置为全 0 或全 1，并完整重算内部状态
     void reset(uint8_t fill = 0);
 
+    // ---- 正则化 ------------------------------------------------------------
+    // 表面积权重：每个"暴露面"计多少能量单位。0 表示关闭（默认）。
+    // 暴露面总数 S = Σ_{占据体素} (6 − 六邻域中占据的个数)，等价于该形状的外表面积。
+    // 惩罚它能抑制孤立体素与毛刺，让结果成为紧凑的"物体"而不是散点云。
+    //
+    // 用整数权重而非浮点：能量全部保持整数运算，增量与重算才能逐位对齐。
+    void set_surface_weight(int64_t weight);
+    int64_t surface_weight() const { return surface_weight_; }
+
+    // 度数惩罚：连通性的**局部**代理量。
+    //   P = Σ_{占据体素} max(0, threshold − 六邻域占据数)
+    // 直觉：实心内部（邻域 6 个）罚 0，表面（4~5 个）罚 0，悬空端（1 个）罚 1，
+    // 孤立体素（0 个）罚 2。因此它专门压制"散点/毛刺"，又不会像表面积那样
+    // 连实心块的外表面一起罚——后者权重稍大就会把解压塌（实测权重 ≥2 时误差
+    // 从 5% 暴涨到 29%）。
+    void set_degree_weight(int64_t weight, int threshold = 2);
+    int64_t degree_weight() const { return degree_weight_; }
+    int64_t degree_penalty() const { return degree_penalty_; }
+    int degree_threshold() const { return degree_threshold_; }
+
     // ---- 查询 --------------------------------------------------------------
     // 注意：所有公开访问器都做边界检查。这不是防御性编程的洁癖——
     // 未 setup 的 Solver 是合法对象，任何越界索引都必须安全返回而不是崩溃。
-    int64_t energy() const { return energy_; }
+    //
+    // energy() 返回**总能量**（数据项 + 正则项），即优化器实际最小化的量；
+    // data_energy() 单独返回像素错配数，报告里说的"误差 %"应当用它。
+    int64_t energy() const {
+        return data_energy_ + surface_weight_ * surface_ + degree_weight_ * degree_penalty_;
+    }
+    int64_t data_energy() const { return data_energy_; }
+    int64_t surface_energy() const { return surface_; }
+
     size_t occupied_count() const { return occupied_; }
     size_t view_error(size_t k) const { return k < view_error_.size() ? view_error_[k] : 0; }
     bool occupied(size_t v) const { return v < occ_.size() && occ_[v] != 0; }
@@ -99,6 +127,15 @@ public:
     bool set_occupancy(const std::vector<uint8_t>& values);
 
 private:
+    // 体素 v 的六邻域中处于占据状态的个数
+    int occupied_neighbors6(size_t v) const;
+
+    // 若把 v 设为 new_value，暴露面总数会变化多少
+    int64_t delta_surface(size_t v, uint8_t new_value) const;
+
+    // 若把 v 设为 new_value，度数惩罚会变化多少
+    int64_t delta_degree(size_t v, uint8_t new_value) const;
+
     Projector projector_;
     std::vector<ViewSpec> views_;  // 冗余保存一份，省去频繁访问 projector_
     std::vector<std::vector<uint8_t>> targets_;  // [k][p]，0 或 1
@@ -108,7 +145,12 @@ private:
 
     int image_width_ = 0;
     int image_height_ = 0;
-    int64_t energy_ = 0;
+    int64_t data_energy_ = 0;   // 数据项（像素错配数）
+    int64_t surface_ = 0;       // 暴露面总数
+    int64_t surface_weight_ = 0;  // 每个暴露面的代价
+    int64_t degree_penalty_ = 0;  // 度数惩罚总和
+    int64_t degree_weight_ = 0;   // 每单位度数惩罚的代价
+    int degree_threshold_ = 2;    // 低于该邻域数才罚
     size_t occupied_ = 0;
     bool valid_ = false;
 };

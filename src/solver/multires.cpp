@@ -1,5 +1,7 @@
 #include "solver/multires.h"
 
+#include "solver/components.h"
+
 #include <algorithm>
 #include <chrono>
 
@@ -95,6 +97,10 @@ MultiresOutcome solve_multires(const std::vector<Axis>& axes, const TargetSet& t
             return outcome;
         }
 
+        // 正则项在每一层都要生效，否则粗层会塞进大量散点，后面很难收拾
+        solver.set_surface_weight(options.surface_weight);
+        solver.set_degree_weight(options.degree_weight, options.degree_threshold);
+
         if (level == 0) {
             solver.reset(0);
         } else {
@@ -123,14 +129,50 @@ MultiresOutcome solve_multires(const std::vector<Axis>& axes, const TargetSet& t
 
         Optimizer optimizer(solver);
         info.optimize = optimizer.run(opt);
+
+        const bool is_last = (level + 1 == schedule.size());
+        if (is_last) {
+            // ---- 连通分量剪枝 ----
+            if (options.prune_max_components > 0 || options.prune_min_size > 0) {
+                size_t removed_components = 0;
+                size_t removed_voxels = 0;
+                std::vector<uint8_t> pruned =
+                    prune_components(solver.occupancy(), res, res, res,
+                                     options.prune_max_components, options.prune_min_size,
+                                     &removed_components, &removed_voxels);
+                solver.set_occupancy(pruned);
+                info.pruned_components = removed_components;
+                info.pruned_voxels = removed_voxels;
+            }
+
+            // ---- 剪枝后精修：把刚被削掉的影子补回来 ----
+            if (options.post_sweeps > 0) {
+                OptimizeOptions post;
+                post.max_restarts = 1;
+                post.max_sweeps_per_restart = options.post_sweeps;
+                post.seed = opt.seed + 104729u;  // 换一个种子，避免重复同一套顺序
+                Optimizer post_optimizer(solver);
+                const OptimizeResult extra = post_optimizer.run(post);
+
+                const int sweep_offset = info.optimize.sweeps;
+                for (auto sample : extra.curve) {
+                    sample.sweep += sweep_offset;
+                    info.optimize.curve.push_back(sample);
+                }
+                info.optimize.sweeps += extra.sweeps;
+                info.optimize.flips += extra.flips;
+            }
+        }
+
         info.energy_after = solver.energy();
+        info.data_energy_after = solver.data_energy();
         info.seconds = std::chrono::duration<double>(
                            std::chrono::steady_clock::now() - level_started)
                            .count();
 
         previous_occupancy = solver.occupancy();
 
-        if (level + 1 == schedule.size()) {
+        if (is_last) {
             // 最后一层：把求解器移到结果里
             outcome.solver = std::move(solver);
         }

@@ -36,12 +36,31 @@ struct MultiresOptions {
     // 这两个值是**最粗一层**的预算，后续层依次右移一位（最少 1）。
     int base_restarts = 32;
     int base_sweeps = 64;
+
+    // ---- 正则化 ----
+    // 每个暴露面的代价（0 = 关闭）。每层都会设置。
+    int64_t surface_weight = 0;
+
+    // 度数惩罚（连通性的局部代理）：每个"六邻域占据数 < threshold"的体素
+    // 罚 (threshold - n6)，再乘以权重。它压制散点但不会压塌实心块。
+    int64_t degree_weight = 0;
+    int degree_threshold = 2;
+
+    // 最终层的连通分量剪枝：只保留最大的若干分量、并丢弃过小的分量。
+    int prune_max_components = 0;  // <=0 表示不限制个数
+    size_t prune_min_size = 0;     // 0 表示不限制大小
+
+    // 剪枝后再跑多少遍 sweep，把刚被削掉的影子补回来
+    int post_sweeps = 0;
 };
 
 struct MultiresLevel {
     int res = 0;
     int64_t energy_before = 0;  // 进入本层（上采样后）的能量
-    int64_t energy_after = 0;
+    int64_t energy_after = 0;   // 离开本层时的**总能量**（含正则项）
+    int64_t data_energy_after = 0;  // 离开本层时的**数据项**（像素错配），报告用
+    size_t pruned_components = 0;
+    size_t pruned_voxels = 0;
     OptimizeResult optimize;
     double seconds = 0.0;
 };

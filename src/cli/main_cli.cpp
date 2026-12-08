@@ -4,6 +4,7 @@
 #include "core/png.h"
 #include "core/target_gen.h"
 #include "core/version.h"
+#include "solver/components.h"
 #include "solver/multires.h"
 #include "solver/optimizer.h"
 #include "solver/solver.h"
@@ -42,6 +43,12 @@ void print_usage() {
     std::printf("  --multires <整数> 启用多分辨率：从该分辨率逐级翻倍到 --res\n");
     std::printf("                    （例如 --multires 8 --res 64 表示 8→16→32→64）\n");
     std::printf("  --replicate       上采样时按比例复制（默认随机分裂，复制会导致细层卡死）\n");
+    std::printf("  --surface <整数>  表面积正则权重：每个暴露面的代价（默认 0 = 关闭）\n");
+    std::printf("  --degree <整数>   度数正则权重：孤立体素/悬空端的代价（默认 0 = 关闭）\n");
+    std::printf("  --degree-threshold <整数>  度数惩罚的阈值（默认 2）\n");
+    std::printf("  --prune <整数>    最终层只保留最大的 N 个连通分量（默认 0 = 不限制）\n");
+    std::printf("  --min-component <整数>  丢弃小于该体素数的连通分量（默认 0 = 不限制）\n");
+    std::printf("  --post <整数>     剪枝后再跑多少遍 sweep 把影子补回来（默认 0）\n");
     std::printf("  --seed <整数>     随机种子（默认 0）\n");
     std::printf("  --out <文件>      输出的 .vox 文件（默认 out.vox）\n");
     std::printf("  --csv <文件>      输出收敛曲线 CSV（可选）\n");
@@ -214,6 +221,12 @@ int cmd_solve(int argc, char** argv) {
     bool replicate = false;
     bool sweeps_given = false;
     bool restarts_given = false;
+    unsigned long surface = 0;
+    unsigned long degree = 0;
+    int degree_threshold = 2;
+    int prune = 0;
+    unsigned long min_component = 0;
+    int post = 0;
     unsigned long seed = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -259,6 +272,42 @@ int cmd_solve(int argc, char** argv) {
             }
         } else if (arg == "--replicate") {
             replicate = true;
+        } else if (arg == "--surface") {
+            if (!take_value(argc, argv, i, "--surface", value)) return 2;
+            if (!parse_ulong(value, surface)) {
+                std::fprintf(stderr, "错误: --surface 取值非法: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--degree") {
+            if (!take_value(argc, argv, i, "--degree", value)) return 2;
+            if (!parse_ulong(value, degree)) {
+                std::fprintf(stderr, "错误: --degree 取值非法: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--degree-threshold") {
+            if (!take_value(argc, argv, i, "--degree-threshold", value)) return 2;
+            if (!parse_int(value, degree_threshold) || degree_threshold < 1) {
+                std::fprintf(stderr, "错误: --degree-threshold 取值非法: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--prune") {
+            if (!take_value(argc, argv, i, "--prune", value)) return 2;
+            if (!parse_int(value, prune) || prune < 0) {
+                std::fprintf(stderr, "错误: --prune 取值非法: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--min-component") {
+            if (!take_value(argc, argv, i, "--min-component", value)) return 2;
+            if (!parse_ulong(value, min_component)) {
+                std::fprintf(stderr, "错误: --min-component 取值非法: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--post") {
+            if (!take_value(argc, argv, i, "--post", value)) return 2;
+            if (!parse_int(value, post) || post < 0) {
+                std::fprintf(stderr, "错误: --post 取值非法: %s\n", value.c_str());
+                return 2;
+            }
         } else if (arg == "--seed") {
             if (!take_value(argc, argv, i, "--seed", value)) return 2;
             if (!parse_ulong(value, seed)) {
@@ -316,6 +365,12 @@ int cmd_solve(int argc, char** argv) {
     mopt.seed = static_cast<uint32_t>(seed);
     mopt.base_restarts = restarts;
     mopt.base_sweeps = sweeps;
+    mopt.surface_weight = static_cast<int64_t>(surface);
+    mopt.degree_weight = static_cast<int64_t>(degree);
+    mopt.degree_threshold = degree_threshold;
+    mopt.prune_max_components = prune;
+    mopt.prune_min_size = static_cast<size_t>(min_component);
+    mopt.post_sweeps = post;
 
     std::printf("求解: %s\n", target_path.c_str());
     std::printf("  网格 %d³，视图 %zu，目标图 %dx%d\n", res, targets.count(), targets.width(),
@@ -323,6 +378,15 @@ int cmd_solve(int argc, char** argv) {
     if (multires > 0) {
         std::printf("  多分辨率: %d → %d，%s，最粗层预算 %d 次重启 × %d 遍\n", multires, res,
                     replicate ? "复制上采样" : "随机分裂上采样", restarts, sweeps);
+    }
+    if (surface > 0 || degree > 0 || prune > 0 || min_component > 0) {
+        std::printf("  正则化:");
+        if (surface > 0) std::printf(" 表面积权重 %lu", surface);
+        if (degree > 0) std::printf(" 度数权重 %lu（阈值 %d）", degree, degree_threshold);
+        if (prune > 0) std::printf(" 保留前 %d 个分量", prune);
+        if (min_component > 0) std::printf(" 丢弃小于 %lu 的分量", min_component);
+        if (post > 0) std::printf(" 剪枝后精修 %d 遍", post);
+        std::printf("\n");
     }
 
     const shadow::MultiresOutcome outcome = shadow::solve_multires(axes, targets, mopt);
@@ -345,22 +409,41 @@ int cmd_solve(int argc, char** argv) {
     const double pixels = static_cast<double>(targets.count()) * targets.width() * targets.height();
 
     for (const auto& level : outcome.levels) {
-        std::printf("  %2d³: 上采样后 %lld → 优化后 %lld（误差 %.2f%%），扫描 %d 遍，%.2f 秒\n",
-                    level.res, (long long)level.energy_before, (long long)level.energy_after,
-                    pixels > 0 ? 100.0 * static_cast<double>(level.energy_after) / pixels : 0.0,
-                    level.optimize.sweeps, level.seconds);
+        std::printf("  %2d³: 数据项 %lld（误差 %.2f%%），总能量 %lld，扫描 %d 遍，%.2f 秒",
+                    level.res, (long long)level.data_energy_after,
+                    pixels > 0 ? 100.0 * static_cast<double>(level.data_energy_after) / pixels : 0.0,
+                    (long long)level.energy_after, level.optimize.sweeps, level.seconds);
+        if (level.pruned_voxels > 0) {
+            std::printf("，剪除 %zu 分量 / %zu 体素", level.pruned_components, level.pruned_voxels);
+        }
+        std::printf("\n");
     }
 
     const shadow::MultiresLevel& last = outcome.levels.back();
     const int64_t initial_energy = outcome.levels.front().energy_before;
-    const int64_t best_energy = last.energy_after;
+    const int64_t best_data = last.data_energy_after;
 
     std::printf("  初始能量 %lld（误差 %.2f%%）\n", (long long)initial_energy,
                 pixels > 0 ? 100.0 * static_cast<double>(initial_energy) / pixels : 0.0);
-    std::printf("  最终能量 %lld（误差 %.2f%%）\n", (long long)best_energy,
-                pixels > 0 ? 100.0 * static_cast<double>(best_energy) / pixels : 0.0);
-    std::printf("  总耗时 %.2f 秒，占据体素 %zu / %zu\n", outcome.seconds,
-                final_solver.occupied_count(), final_solver.voxel_count());
+    std::printf("  最终数据项 %lld（误差 %.2f%%），总能量 %lld（含正则项）\n",
+                (long long)best_data,
+                pixels > 0 ? 100.0 * static_cast<double>(best_data) / pixels : 0.0,
+                (long long)last.energy_after);
+    std::printf("  总耗时 %.2f 秒，占据体素 %zu / %zu，暴露面 %lld\n", outcome.seconds,
+                final_solver.occupied_count(), final_solver.voxel_count(),
+                (long long)final_solver.surface_energy());
+
+    {
+        const shadow::ComponentSet cs = shadow::label_components(
+            final_solver.occupancy(), final_solver.nx(), final_solver.ny(), final_solver.nz());
+        std::printf("  连通分量 %zu 个", cs.count);
+        if (cs.count > 0 && cs.count <= 8) {
+            std::printf("（体素数:");
+            for (size_t i = 0; i < cs.sizes.size(); ++i) std::printf(" %zu", cs.sizes[i]);
+            std::printf("）");
+        }
+        std::printf("\n");
+    }
 
     for (size_t k = 0; k < final_solver.view_count(); ++k) {
         // 覆盖率对比是判断"结果是否合理"的第一手数据：
