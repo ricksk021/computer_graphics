@@ -40,6 +40,12 @@ public:
         return light_tilt_[index & 3][component & 1];
     }
 
+    // 软阴影与 AO 参数。soft_samples <= 0 时是硬阴影（等价于 S2.4），ao_samples <= 0 时关闭 AO。
+    void set_soft(float light_radius, int samples);
+    void set_ao(float radius, int samples);
+    int soft_samples() const { return soft_samples_; }
+    float light_radius() const { return light_radius_; }
+
     // 正交影子图：渲染"视图 axis 上的影子"到当前帧缓冲（不经过相机）。
     // 像素 (i,j) 与 CPU 投影器的采样规则严格一致：像素中心映射回体素索引后沿轴查找。
     // 这是 S2.4 交叉验证的核心——GPU 结果必须与 CPU 求解器的三视图逐像素相同。
@@ -71,6 +77,12 @@ private:
 
     // 三盏灯的横向偏转
     float light_tilt_[3][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+
+    // 软阴影 / AO
+    float light_radius_ = 0.12f;
+    int soft_samples_ = 0;   // 默认关闭 = 硬阴影
+    float ao_radius_ = 0.25f;
+    int ao_samples_ = 0;     // 默认关闭
 };
 
 }  // namespace shadow

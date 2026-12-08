@@ -46,6 +46,10 @@ void print_usage() {
     std::printf("  --verify-light       拖灯自检：连续偏转灯光，检查影子是否连续变形\n");
     std::printf("  --view <0..4>        初始视角（0 舞台 / 1-3 正视图 / 4 自由环绕）\n");
     std::printf("  --light-tilt <i> <a> <b>  把第 i 盏灯（0/1/2）偏转 (a,b) 弧度\n");
+    std::printf("  --soft <样本数>      软阴影采样数（默认 0 = 硬阴影）\n");
+    std::printf("  --light-radius <r>   光源圆盘半径（默认 0.12）\n");
+    std::printf("  --ao <样本数>        AO 采样数（默认 0 = 关闭）\n");
+    std::printf("  --verify-soft        软阴影自检：半影宽度应随光源半径单调变化\n");
     std::printf("  --room               渲染三面墙与地面（默认关闭，只画雕塑）\n");
     std::printf("  --shadow-size <像素> 影子图对拍用的图像边长（默认 128）\n");
     std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048）\n");
@@ -374,6 +378,11 @@ int main(int argc, char** argv) {
     bool verify_shadow = false;
     bool verify_camera = false;
     bool verify_light = false;
+    bool verify_soft = false;
+    int soft_samples = 0;
+    float light_radius = 0.12f;
+    int ao_samples = 0;
+    float ao_radius = 0.25f;
     int initial_view = 0;
     int cli_light_index = -1;
     float cli_light_tilt[2] = {0.0f, 0.0f};
@@ -410,6 +419,38 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-light") {
             verify_light = true;
+            continue;
+        }
+        if (arg == "--verify-soft") {
+            verify_soft = true;
+            continue;
+        }
+        if (arg == "--soft" || arg == "--ao") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
+                return 2;
+            }
+            int value = 0;
+            if (!parse_int(argv[++i], value) || value < 0 || value > 64) {
+                std::fprintf(stderr, "错误: %s 取值非法（0..64）\n", arg.c_str());
+                return 2;
+            }
+            if (arg == "--soft") soft_samples = value;
+            else ao_samples = value;
+            continue;
+        }
+        if (arg == "--light-radius" || arg == "--ao-radius") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
+                return 2;
+            }
+            float value = 0.0f;
+            if (!parse_float(argv[++i], value) || value < 0.0f || value > 2.0f) {
+                std::fprintf(stderr, "错误: %s 取值非法（0..2）\n", arg.c_str());
+                return 2;
+            }
+            if (arg == "--light-radius") light_radius = value;
+            else ao_radius = value;
             continue;
         }
         if (arg == "--view" || arg == "--light-tilt") {
@@ -571,6 +612,8 @@ int main(int argc, char** argv) {
         app.shutdown();
         return 1;
     }
+    renderer.set_soft(light_radius, soft_samples);
+    renderer.set_ao(ao_radius, ao_samples);
 
     int fb_width = 0;
     int fb_height = 0;
@@ -652,6 +695,77 @@ int main(int argc, char** argv) {
 
         fbo.destroy();
         marker_renderer.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 软阴影自检：半影宽度必须随光源半径单调变化 ----
+    // 用"影子因子"视图（模式 5）测量：统计既不是全亮也不是全暗的灰色像素数，
+    // 那就是半影面积。硬阴影下该数字必须为 0。
+    if (verify_soft) {
+        const int vw = 320;
+        const int vh = 240;
+        std::printf("\n===== 软阴影自检 =====\n");
+        std::printf("用影子因子视图统计半影像素（既非全亮也非全暗的灰色像素）\n\n");
+
+        shadow::Framebuffer fbo;
+        if (!fbo.init(vw, vh, &error)) {
+            std::fprintf(stderr, "帧缓冲创建失败: %s\n", error.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        const shadow::CameraParams camera =
+            make_camera(225.0f, 16.0f, 5.6f, 45.0f, static_cast<float>(vw) / vh);
+
+        auto measure = [&](float radius, int samples) -> int {
+            renderer.set_soft(radius, samples);
+            fbo.bind();
+            glViewport(0, 0, vw, vh);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            renderer.render(camera, vw, vh, 5, /*show_room=*/true, 2.4f);
+
+            std::vector<uint8_t> rgb;
+            read_pixels(vw, vh, fbo.id(), rgb);
+
+            int penumbra = 0;
+            for (int p = 0; p < vw * vh; ++p) {
+                const int r = rgb[p * 3];
+                const int g = rgb[p * 3 + 1];
+                const int b = rgb[p * 3 + 2];
+                // 模式 5 对墙面输出 vec3(1-s)，三通道严格相等。
+                // 用精确相等而不是容差：雕塑边缘的轮廓光近似中性灰（如 79,74,78），
+                // 容差稍大就会把它误判成半影。
+                if (r != g || g != b) continue;
+                if (r > 30 && r < 225) ++penumbra;
+            }
+            return penumbra;
+        };
+
+        const int hard = measure(light_radius, 0);
+        std::printf("  硬阴影（样本 0）          半影像素 %5d   %s\n", hard,
+                    hard == 0 ? "✓ 无中间灰度" : "✗ 不该有渐变");
+
+        const float radii[5] = {0.05f, 0.10f, 0.20f, 0.35f, 0.50f};
+        int counts[5] = {0, 0, 0, 0, 0};
+        for (int i = 0; i < 5; ++i) {
+            counts[i] = measure(radii[i], 16);
+            std::printf("  软阴影 半径 %.2f（16 样本）  半影像素 %5d\n", radii[i], counts[i]);
+        }
+
+        bool monotonic = true;
+        for (int i = 1; i < 5; ++i) {
+            if (counts[i] < counts[i - 1]) monotonic = false;
+        }
+
+        std::printf("\n  单调性：%s\n", monotonic ? "半影随半径单调不减 ✓" : "不单调 ✗");
+        const bool passed = (hard == 0) && monotonic && counts[4] > counts[0];
+
+        renderer.set_soft(light_radius, soft_samples);
+        fbo.destroy();
         renderer.destroy();
         app.shutdown();
         return passed ? 0 : 1;

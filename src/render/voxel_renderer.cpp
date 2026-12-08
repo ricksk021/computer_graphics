@@ -146,9 +146,73 @@ uniform float uRoomHalf;    // 房间半尺寸
 uniform vec3  uLight0;      // 三盏灯的方向（从墙指向光源，已归一化）
 uniform vec3  uLight1;
 uniform vec3  uLight2;
+uniform int   uSoftSamples;  // 软阴影样本数；<= 0 表示硬阴影
+uniform float uLightRadius;  // 光源圆盘半径
+uniform int   uAoSamples;    // AO 采样数；<= 0 表示关闭
+uniform float uAoRadius;     // AO 短射线长度
 
 // 前向声明：定义在 safe_div 之后（GLSL 330 支持函数原型）
-bool occluded(vec3 ro, vec3 rd, ivec3 n);
+bool occluded(vec3 ro, vec3 rd, ivec3 n, float max_t);
+
+// 构造与给定方向垂直的两个切向
+void basis(vec3 dir, out vec3 t1, out vec3 t2) {
+    vec3 up = abs(dir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t1 = normalize(cross(up, dir));
+    t2 = cross(dir, t1);
+}
+
+// 软阴影：把光源当成一个半径 uLightRadius 的圆盘，在盘上取 uSoftSamples 个
+// 低差异样本，统计被挡的比例。样本数 <= 0 时退化为硬阴影（与 S2.4 完全一致）。
+float wall_shadow(vec3 p, vec3 light_dir, ivec3 n) {
+    if (uSoftSamples <= 0) {
+        return occluded(p + light_dir * 0.002, light_dir, n, 0.0) ? 1.0 : 0.0;
+    }
+
+    vec3 t1, t2;
+    basis(light_dir, t1, t2);
+
+    const float light_dist = 4.0;  // 光源到墙的名义距离，只影响角尺寸
+    const int MAXS = 32;
+    int count = uSoftSamples > MAXS ? MAXS : uSoftSamples;
+
+    float blocked = 0.0;
+    for (int i = 0; i < MAXS; ++i) {
+        if (i >= count) break;
+        // 黄金角螺旋：低差异、不需要随机数，结果稳定不闪烁
+        float fi = float(i) + 0.5;
+        float r = sqrt(fi / float(count)) * uLightRadius;
+        float theta = fi * 2.39996323;
+        vec3 offset = (t1 * cos(theta) + t2 * sin(theta)) * r;
+        vec3 dir = normalize(light_dir * light_dist + offset);
+        if (occluded(p + dir * 0.002, dir, n, 0.0)) blocked += 1.0;
+    }
+    return blocked / float(count);
+}
+
+// 环境光遮蔽：法线半球上取短射线，被挡的比例越高说明越"凹"
+float ambient_occlusion(vec3 p, vec3 n, ivec3 grid) {
+    if (uAoSamples <= 0) return 0.0;
+
+    vec3 t1, t2;
+    basis(n, t1, t2);
+
+    const int MAXS = 16;
+    int count = uAoSamples > MAXS ? MAXS : uAoSamples;
+
+    float occ = 0.0;
+    for (int i = 0; i < MAXS; ++i) {
+        if (i >= count) break;
+        float fi = float(i) + 0.5;
+        // 余弦加权的半球采样（重要性采样，更符合 AO 的积分）
+        float r = sqrt(fi / float(count));
+        float theta = fi * 2.39996323;
+        vec2 disk = vec2(cos(theta), sin(theta)) * r;
+        vec3 dir = normalize(t1 * disk.x + t2 * disk.y + n * (0.35 + 0.65 * r));
+
+        if (occluded(p + n * 0.004, dir, grid, uAoRadius)) occ += 1.0;
+    }
+    return occ / float(count);
+}
 
 // 墙面着色：axis 指明这面墙接收哪个轴向光的影子
 // axis 0 -> +x 墙，axis 2 -> +z 墙，axis 1 -> 地面（竖直方向的灯）
@@ -157,16 +221,16 @@ vec3 shade_wall(int axis, vec3 p) {
     vec3 light_dir = (axis == 0) ? uLight0 : ((axis == 1) ? uLight1 : uLight2);
     light_dir = normalize(light_dir);
 
-    // 从墙面点朝光源方向做一次遍历；起点稍微离开墙面避免自遮挡
-    bool shadowed = occluded(p + light_dir * 0.002, light_dir, n3);
+    // shadowed: 0 = 全亮，1 = 全暗；软阴影下是中间值，半影因此是渐变的
+    float shadowed = wall_shadow(p, light_dir, n3);
+    float lit = 1.0 - shadowed;
 
     // 墙面/地面的微弱纵向明暗，给房间一点体积感
     float ambient = 0.26 + 0.14 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 base = (axis == 1) ? vec3(0.72, 0.70, 0.66) : vec3(0.86, 0.84, 0.80);
-    if (shadowed) {
-        return base * (ambient * 0.42);  // 影子里只剩很暗的环境光
-    }
-    return base * ambient;
+
+    // 全暗时只剩 ambient*0.42；全亮时是 ambient+0.55；中间按 lit 线性插值
+    return base * (ambient * 0.42 + lit * (ambient * 0.58 + 0.55));
 }
 
 // 除零保护：分量为 0 时返回一个极大的值，保证该轴永远不会被选中
@@ -177,13 +241,15 @@ vec3 safe_div(vec3 a, vec3 b) {
         abs(b.z) < 1e-9 ? 1e30 : a.z / b.z);
 }
 
-// 沿任意方向做体素遍历，判断该点是否被挡住（用于可拖拽的灯）
-bool occluded(vec3 ro, vec3 rd, ivec3 n) {
+// 沿任意方向做体素遍历，判断该点是否被挡住。
+// max_t > 0 时只走这么远（AO 的短射线用）；<= 0 表示走到底。
+bool occluded(vec3 ro, vec3 rd, ivec3 n, float max_t) {
     vec3 inv = safe_div(vec3(1.0), rd);
     vec3 ta = (-1.0 - ro) * inv;
     vec3 tb = (1.0 - ro) * inv;
     float tEnter = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
     float tExit = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+    if (max_t > 0.0) tExit = min(tExit, max_t);
     if (tExit <= max(tEnter, 0.0)) return false;
     tEnter = max(tEnter, 0.0);
 
@@ -313,8 +379,15 @@ void main() {
     float tVox = hit ? (tEnter + tHit) : 1e30;
 
     if (tWall < tVox) {
-        // 地面也走 shade_wall(1)：axis=1 的映射是 (u<-x, v<-z)，正好是地面的坐标
-        FragColor = vec4(shade_wall(wall_axis, ro + rd * tWall), 1.0);
+        vec3 wall_p = ro + rd * tWall;
+        if (uShadeMode == 5) {
+            // 诊断：影子因子（白 = 被照到，黑 = 全暗）。半影呈现为中间灰度。
+            vec3 ldir = (wall_axis == 0) ? uLight0 : ((wall_axis == 1) ? uLight1 : uLight2);
+            float s = wall_shadow(wall_p, normalize(ldir), ivec3(uGridRes));
+            FragColor = vec4(vec3(1.0 - s), 1.0);
+        } else {
+            FragColor = vec4(shade_wall(wall_axis, wall_p), 1.0);
+        }
         return;
     }
 
@@ -377,11 +450,18 @@ void main() {
 
     // 头灯：光源与相机同向，因此"法线朝向相机时最亮"这条性质可以直接验证
     float ndl = ndv;
-    float ambient = 0.14;
+    float ambient = 0.26;
     float rim = pow(1.0 - ndv, 3.0);
 
+    // 环境光遮蔽：法线半球上的短射线，凹处变暗。
+    // 同时衰减环境光与轮廓光，否则凹缝里只剩轮廓光、看起来反而更亮。
+    vec3 world_pos = surf01 * 2.0 - 1.0;
+    float ao = ambient_occlusion(world_pos, normal, ivec3(uGridRes));
+    float ao_factor = 1.0 - 0.90 * ao;
+
     vec3 albedo = vec3(0.92, 0.74, 0.52);
-    vec3 color = albedo * (ambient + 0.9 * ndl) + vec3(0.30, 0.36, 0.55) * rim * 0.55;
+    vec3 color = albedo * (ambient * ao_factor + 0.82 * ndl) +
+                 vec3(0.30, 0.36, 0.55) * rim * 0.35 * (0.25 + 0.75 * ao_factor);
 
     // 轻微距离衰减，让前后层次分得开
     color *= 0.88 + 0.12 * exp(-tAbs * 0.25);
@@ -461,6 +541,16 @@ void VoxelRenderer::set_light_tilt(int index, float t1, float t2) {
     if (index < 0 || index > 2) return;
     light_tilt_[index][0] = t1;
     light_tilt_[index][1] = t2;
+}
+
+void VoxelRenderer::set_soft(float light_radius, int samples) {
+    light_radius_ = light_radius;
+    soft_samples_ = samples;
+}
+
+void VoxelRenderer::set_ao(float radius, int samples) {
+    ao_radius_ = radius;
+    ao_samples_ = samples;
 }
 
 void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary) {
@@ -604,6 +694,10 @@ void VoxelRenderer::render(const CameraParams& camera, int width, int height, in
     glUniform1i(program_.uniform("uShadeMode"), shade_mode);
     glUniform1i(program_.uniform("uShowRoom"), show_room ? 1 : 0);
     glUniform1f(program_.uniform("uRoomHalf"), room_half);
+    glUniform1i(program_.uniform("uSoftSamples"), soft_samples_);
+    glUniform1f(program_.uniform("uLightRadius"), light_radius_);
+    glUniform1i(program_.uniform("uAoSamples"), ao_samples_);
+    glUniform1f(program_.uniform("uAoRadius"), ao_radius_);
 
     // 三盏灯的方向（从墙指向光源）。默认严格轴向，与求解器的正交投影一致；
     // 拖灯时加入横向分量，影子随之连续变形。
