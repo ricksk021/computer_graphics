@@ -90,7 +90,8 @@ add_executable(shadow_studio
     src/app/main_gui.cpp
     src/render/gl_app.cpp
     src/render/voxel_renderer.cpp
-    src/render/dda_reference.cpp)
+    src/render/dda_reference.cpp
+    src/render/post_process.cpp)
 target_link_libraries(shadow_studio PRIVATE shadow_core)
 
 # ---------------------------------------------------------------- OpenGL 依赖

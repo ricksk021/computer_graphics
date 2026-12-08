@@ -12,6 +12,7 @@
 #include "core/voxel.h"
 #include "render/dda_reference.h"
 #include "render/gl_app.h"
+#include "render/post_process.h"
 #include "render/voxel_renderer.h"
 #include "solver/projector.h"
 
@@ -50,6 +51,11 @@ void print_usage() {
     std::printf("  --light-radius <r>   光源圆盘半径（默认 0.12）\n");
     std::printf("  --ao <样本数>        AO 采样数（默认 0 = 关闭）\n");
     std::printf("  --verify-soft        软阴影自检：半影宽度应随光源半径单调变化\n");
+    std::printf("  --tonemap <0|1>      色调映射开关（默认 1）\n");
+    std::printf("  --exposure <值>      曝光（默认 1.0）\n");
+    std::printf("  --bloom <值>         泛光强度（默认 0.55）\n");
+    std::printf("  --vignette <值>      渐晕强度（默认 0.35）\n");
+    std::printf("  --verify-tonemap     色调映射自检：高光不过曝、有滚降、泛光可调\n");
     std::printf("  --room               渲染三面墙与地面（默认关闭，只画雕塑）\n");
     std::printf("  --shadow-size <像素> 影子图对拍用的图像边长（默认 128）\n");
     std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048）\n");
@@ -379,6 +385,11 @@ int main(int argc, char** argv) {
     bool verify_camera = false;
     bool verify_light = false;
     bool verify_soft = false;
+    bool verify_tonemap = false;
+    int tonemap_on = 1;
+    float exposure = 1.0f;
+    float bloom_strength = 0.55f;
+    float vignette = 0.35f;
     int soft_samples = 0;
     float light_radius = 0.12f;
     int ao_samples = 0;
@@ -423,6 +434,36 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-soft") {
             verify_soft = true;
+            continue;
+        }
+        if (arg == "--verify-tonemap") {
+            verify_tonemap = true;
+            continue;
+        }
+        if (arg == "--tonemap") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --tonemap 缺少取值\n");
+                return 2;
+            }
+            if (!parse_int(argv[++i], tonemap_on) || (tonemap_on != 0 && tonemap_on != 1)) {
+                std::fprintf(stderr, "错误: --tonemap 只接受 0 或 1\n");
+                return 2;
+            }
+            continue;
+        }
+        if (arg == "--exposure" || arg == "--bloom" || arg == "--vignette") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
+                return 2;
+            }
+            float value = 0.0f;
+            if (!parse_float(argv[++i], value) || value < 0.0f || value > 8.0f) {
+                std::fprintf(stderr, "错误: %s 取值非法（0..8）\n", arg.c_str());
+                return 2;
+            }
+            if (arg == "--exposure") exposure = value;
+            else if (arg == "--bloom") bloom_strength = value;
+            else vignette = value;
             continue;
         }
         if (arg == "--soft" || arg == "--ao") {
@@ -695,6 +736,119 @@ int main(int argc, char** argv) {
 
         fbo.destroy();
         marker_renderer.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 色调映射自检 ----
+    // 判据：① 开色调映射后纯白像素明显减少、且出现大量中间亮度（滚降）；
+    //       ② 泛光强度增大时整帧平均亮度单调上升。
+    if (verify_tonemap) {
+        const int vw = 320;
+        const int vh = 240;
+        std::printf("\n===== 色调映射自检 =====\n");
+        std::printf("用 2.0 的曝光把画面推过曝，对比开/关色调映射的削顶程度\n\n");
+
+        shadow::Framebuffer ldr;
+        if (!ldr.init(vw, vh, &error)) {
+            std::fprintf(stderr, "帧缓冲创建失败: %s\n", error.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        shadow::PostProcess post;
+        if (!post.init(vw, vh, &error)) {
+            std::fprintf(stderr, "后处理初始化失败: %s\n", error.c_str());
+            ldr.destroy();
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        const shadow::CameraParams camera =
+            make_camera(225.0f, 16.0f, 5.6f, 45.0f, static_cast<float>(vw) / vh);
+
+        auto render_once = [&](bool tonemap, float bloom, float exposure_value,
+                               std::vector<uint8_t>& out) {
+            post.bind_scene();
+            glViewport(0, 0, vw, vh);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            renderer.render(camera, vw, vh, 0, /*show_room=*/true, 2.4f);
+
+            ldr.bind();
+            glViewport(0, 0, vw, vh);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+
+            shadow::PostProcess::Settings s;
+            s.exposure = exposure_value;
+            s.bloom_strength = bloom;
+            s.vignette = 0.0f;  // 关掉渐晕，避免干扰亮度统计
+            s.tonemap = tonemap;
+            post.apply(vw, vh, s);
+
+            read_pixels(vw, vh, ldr.id(), out);
+        };
+
+        auto count_white = [&](const std::vector<uint8_t>& rgb) {
+            int white = 0;
+            for (int p = 0; p < vw * vh; ++p) {
+                if (rgb[p * 3] == 255 && rgb[p * 3 + 1] == 255 && rgb[p * 3 + 2] == 255) ++white;
+            }
+            return white;
+        };
+        auto count_rolloff = [&](const std::vector<uint8_t>& rgb) {
+            int mid = 0;
+            for (int p = 0; p < vw * vh; ++p) {
+                const int r = rgb[p * 3];
+                if (r > 200 && r < 255) ++mid;
+            }
+            return mid;
+        };
+        auto mean_luma = [&](const std::vector<uint8_t>& rgb) {
+            double sum = 0.0;
+            for (int p = 0; p < vw * vh; ++p) {
+                sum += 0.299 * rgb[p * 3] + 0.587 * rgb[p * 3 + 1] + 0.114 * rgb[p * 3 + 2];
+            }
+            return sum / (vw * vh);
+        };
+
+        std::vector<uint8_t> on_rgb, off_rgb;
+        render_once(true, 0.0f, 2.0f, on_rgb);    // 2.0 曝光：故意推过曝，比较削顶
+        render_once(false, 0.0f, 2.0f, off_rgb);
+
+        const int white_on = count_white(on_rgb);
+        const int white_off = count_white(off_rgb);
+        const int roll_on = count_rolloff(on_rgb);
+        const int roll_off = count_rolloff(off_rgb);
+
+        std::printf("  色调映射 开：死白 %5d 像素，滚降区间(200,255) %5d 像素\n", white_on, roll_on);
+        std::printf("  色调映射 关：死白 %5d 像素，滚降区间(200,255) %5d 像素\n", white_off,
+                    roll_off);
+
+        std::printf("\n  泛光强度对整帧亮度的影响（曝光降到 0.6，留出让泛光体现的余量）：\n");
+        const float strengths[3] = {0.0f, 0.8f, 1.6f};
+        double means[3] = {0.0, 0.0, 0.0};
+        for (int i = 0; i < 3; ++i) {
+            std::vector<uint8_t> rgb;
+            render_once(true, strengths[i], 0.6f, rgb);
+            means[i] = mean_luma(rgb);
+            std::printf("    强度 %.1f -> 平均亮度 %.2f\n", strengths[i], means[i]);
+        }
+
+        const bool clip_reduced = (white_on < white_off) && (roll_on > roll_off);
+        const bool bloom_monotonic = (means[1] > means[0]) && (means[2] > means[1]);
+        std::printf("\n  过曝差异：%s\n", clip_reduced ? "开色调映射后死白明显减少 ✓" : "没有明显区别 ✗");
+        std::printf("  泛光可调：%s\n", bloom_monotonic ? "亮度随强度单调上升 ✓" : "不单调 ✗");
+
+        const bool passed = clip_reduced && bloom_monotonic;
+        std::printf("\n%s\n", passed ? "色调映射自检通过" : "色调映射自检未通过");
+
+        post.destroy();
+        ldr.destroy();
         renderer.destroy();
         app.shutdown();
         return passed ? 0 : 1;
@@ -1013,6 +1167,22 @@ int main(int argc, char** argv) {
 
     // ---- 交互模式 ----
     // 命令行给的 azimuth/elevation/distance 作为初始值，之后由鼠标改动
+    shadow::PostProcess post;
+    if (!post.init(fb_width, fb_height, &error)) {
+        std::fprintf(stderr, "后处理初始化失败: %s\n", error.c_str());
+        renderer.destroy();
+        offscreen.destroy();
+        app.shutdown();
+        return 1;
+    }
+    shadow::PostProcess::Settings post_settings;
+    post_settings.exposure = exposure;
+    post_settings.bloom_strength = bloom_strength;
+    post_settings.vignette = vignette;
+    post_settings.tonemap = (tonemap_on == 1);
+    std::printf("后处理: 色调映射 %s，曝光 %.2f，泛光 %.2f，渐晕 %.2f\n",
+                post_settings.tonemap ? "开" : "关", exposure, bloom_strength, vignette);
+
     Interaction interaction;
     interaction.azimuth = azimuth;
     interaction.elevation = elevation;
@@ -1049,16 +1219,26 @@ int main(int argc, char** argv) {
             }
         }
 
+        const int mode = interaction.view_mode;
+        const bool ortho_view = (mode >= 1 && mode <= 3);
+
         if (direct_mode) {
             shadow::Framebuffer::unbind();
-        } else {
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        } else if (ortho_view) {
+            // 正视图不做后处理：它的用途是和 CPU 三视图逐像素对照
             offscreen.bind();
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        } else {
+            // 3D 场景走 HDR 通路：先渲到浮点缓冲，再后处理
+            post.bind_scene();
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
         }
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
 
-        const int mode = interaction.view_mode;
-        if (mode >= 1 && mode <= 3) {
+        if (ortho_view) {
             // 视角②：正交正视图。用居中的正方形视口，避免图像被拉伸
             const int side = std::min(current_width, current_height);
             glViewport((current_width - side) / 2, (current_height - side) / 2, side, side);
@@ -1073,6 +1253,15 @@ int main(int argc, char** argv) {
         }
 
         if (!direct_mode) {
+            if (!ortho_view) {
+                // 合成到 LDR 缓冲（色调映射 + 泛光 + 渐晕）
+                offscreen.bind();
+                glViewport(0, 0, current_width, current_height);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                post.apply(current_width, current_height, post_settings);
+            }
+
             std::vector<uint8_t> rgb;
             if (!screenshot_path.empty() && frame == 0) {
                 read_pixels(current_width, current_height, offscreen.id(), rgb);
