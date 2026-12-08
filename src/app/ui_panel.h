@@ -41,6 +41,10 @@ struct UiState {
     bool show_pip = true;
     bool show_panel = true;
 
+    // 渐进累积（S4.3）：相机静止时逐帧抖动累积抗锯齿
+    bool accumulate = true;
+    int accum_now = 0;  // 当前已累积的样本数（主程序每帧写入，仅供显示）
+
     // 优化过程回放（S4.2）。has_trace 由主程序在加载日志后置位。
     bool has_trace = false;
     int trace_flips = 0;

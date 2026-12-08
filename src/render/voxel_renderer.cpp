@@ -140,6 +140,7 @@ uniform vec3  uCamRight;
 uniform vec3  uCamUp;
 uniform float uTanHalfFov;
 uniform float uAspect;
+uniform vec2  uJitter;      // 亚像素抖动（像素单位），渐进累积用
 uniform int   uShadeMode;   // 0 = 光照，1 = 纯色，2 = 法线可视化，3 = 表面点
 uniform int   uShowRoom;    // 1 = 显示三面墙与地面
 uniform float uRoomHalf;    // 房间半尺寸
@@ -283,7 +284,9 @@ bool occluded(vec3 ro, vec3 rd, ivec3 n, float max_t) {
 
 
 void main() {
-    vec2 ndc = (gl_FragCoord.xy / uRes) * 2.0 - 1.0;
+    // uJitter 是亚像素偏移（单位：像素），渐进累积时逐帧换一个位置，
+    // 累积多帧就等价于在一个像素内多点采样 -> 抗锯齿。
+    vec2 ndc = ((gl_FragCoord.xy + uJitter) / uRes) * 2.0 - 1.0;
     vec3 rd = normalize(uCamForward +
                         uTanHalfFov * (ndc.x * uAspect * uCamRight + ndc.y * uCamUp));
     vec3 ro = uCamPos;
@@ -753,7 +756,7 @@ bool VoxelRenderer::set_grid(const VoxelGrid& grid, std::string* error) {
 }
 
 void VoxelRenderer::render(const CameraParams& camera, int width, int height, int shade_mode,
-                           bool show_room, float room_half) {
+                           bool show_room, float room_half, float jitter_x, float jitter_y) {
     if (!ready() || width <= 0 || height <= 0) return;
 
     program_.use();
@@ -812,6 +815,7 @@ void VoxelRenderer::render(const CameraParams& camera, int width, int height, in
     glUniform3f(program_.uniform("uCamUp"), camera.up[0], camera.up[1], camera.up[2]);
     glUniform1f(program_.uniform("uTanHalfFov"), camera.tan_half_fov);
     glUniform1f(program_.uniform("uAspect"), camera.aspect);
+    glUniform2f(program_.uniform("uJitter"), jitter_x, jitter_y);
 
     triangle_.draw();
 }

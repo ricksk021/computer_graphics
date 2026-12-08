@@ -34,11 +34,19 @@ public:
 
     // 场景应当渲染到这个缓冲里（它保存的是 HDR 结果）
     void bind_scene();
+    // 在渲染场景**之前**调用，保证内部缓冲已是目标尺寸。
+    // apply() 内部也会检查并重建，但那是渲染之后——若尺寸刚变过，
+    // 场景纹理会被销毁重建，刚渲染的内容就丢了（表现为全黑）。
+    void prepare(int width, int height);
     int width() const { return width_; }
     int height() const { return height_; }
 
     // 把 HDR 场景 + 泛光合成后，输出到**当前绑定的帧缓冲**
-    void apply(int width, int height, const Settings& settings);
+    // source_texture = 0 时用内部的场景纹理；传入渐进累积的结果时走它
+    void apply(int width, int height, const Settings& settings, unsigned int source_texture = 0);
+
+    // 场景（HDR）纹理，供渐进累积读取
+    unsigned int scene_texture() const { return scene_texture_; }
 
 private:
     bool create_targets(int width, int height, std::string* error);

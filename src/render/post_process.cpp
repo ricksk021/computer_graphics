@@ -208,11 +208,21 @@ void PostProcess::bind_scene() {
     glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
 }
 
-void PostProcess::apply(int width, int height, const Settings& settings) {
+void PostProcess::prepare(int width, int height) {
+    if (width != width_ || height != height_) {
+        std::string error;
+        create_targets(width, height, &error);
+    }
+}
+
+void PostProcess::apply(int width, int height, const Settings& settings,
+                        unsigned int source_texture) {
     if (width != width_ || height != height_) {
         std::string error;
         if (!create_targets(width, height, &error)) return;
     }
+
+    const unsigned int scene_tex = (source_texture != 0) ? source_texture : scene_texture_;
 
     // 记住调用方绑定的帧缓冲：中间的提取与模糊会切换绑定，合成时必须还回去，
     // 否则结果会画进模糊缓冲里、屏幕一片漆黑。
@@ -226,7 +236,7 @@ void PostProcess::apply(int width, int height, const Settings& settings) {
     glClear(GL_COLOR_BUFFER_BIT);
     bright_program_.use();
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, scene_texture_);
+    glBindTexture(GL_TEXTURE_2D, scene_tex);
     glUniform1i(bright_program_.uniform("uScene"), 0);
     glUniform1f(bright_program_.uniform("uThreshold"), settings.bloom_threshold);
     triangle_.draw();
@@ -262,7 +272,7 @@ void PostProcess::apply(int width, int height, const Settings& settings) {
     glViewport(0, 0, width, height);
     composite_program_.use();
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, scene_texture_);
+    glBindTexture(GL_TEXTURE_2D, scene_tex);
     glUniform1i(composite_program_.uniform("uScene"), 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, src);

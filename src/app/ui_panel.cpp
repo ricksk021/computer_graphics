@@ -138,6 +138,16 @@ bool draw_ui(UiState& state, unsigned int pip_texture, int pip_thumb, int screen
             ImGui::TextDisabled("样本 0 = 关闭");
         }
 
+        if (ImGui::CollapsingHeader("渐进累积", ImGuiTreeNodeFlags_DefaultOpen)) {
+            changed |= ImGui::Checkbox("静止时累积抗锯齿", &state.accumulate);
+            if (state.accumulate) {
+                ImGui::Text("当前样本数 %d", state.accum_now);
+            } else {
+                ImGui::TextDisabled("已关闭（每帧单样本）");
+            }
+            ImGui::TextDisabled("相机一移动就自动重置");
+        }
+
         if (ImGui::CollapsingHeader("优化过程回放", ImGuiTreeNodeFlags_DefaultOpen)) {
             if (!state.has_trace) {
                 ImGui::TextDisabled("未加载翻转日志（用 --trace 生成）");

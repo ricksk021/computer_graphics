@@ -30,8 +30,10 @@ public:
 
     // 着色模式：0 = 法线光照；1 = 纯色（几何对拍用）；2 = 法线可视化；3 = 表面点可视化
     // show_room = true 时额外渲染三面墙与地面（墙上有对应轴向光的影子）
+    // jitter_x/jitter_y 是亚像素偏移（像素单位），渐进累积抗锯齿用；默认 0 不影响其他调用。
     void render(const CameraParams& camera, int width, int height, int shade_mode = 0,
-                bool show_room = false, float room_half = 2.4f);
+                bool show_room = false, float room_half = 2.4f, float jitter_x = 0.0f,
+                float jitter_y = 0.0f);
 
     // 灯光的横向偏转（弧度）。索引 0/1/2 对应 +x 墙 / 地面 / +z 墙，
     // 每项是 (切向1, 切向2) 的偏移量。全 0 时严格轴向，与求解器的投影一致。

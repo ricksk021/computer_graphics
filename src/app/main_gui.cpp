@@ -14,6 +14,7 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
+#include "render/accumulate.h"
 #include "render/dda_reference.h"
 #include "render/gl_app.h"
 #include "render/pip.h"
@@ -276,6 +277,75 @@ struct Interaction {
 
 float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+// 影响最终画面的状态快照。相机或任一参数变化时，渐进累积必须重置，
+// 否则新画面会和旧样本混在一起，出现拖影。
+struct RenderState {
+    float azimuth = 0.0f;
+    float elevation = 0.0f;
+    float distance = 0.0f;
+    float fov = 0.0f;
+    int view_mode = 0;
+    float tilt[3][2] = {};
+    float light_power[3] = {};
+    float light_radius = 0.0f;
+    float ao_radius = 0.0f;
+    int soft = 0;
+    int ao = 0;
+    float exposure = 0.0f;
+    float bloom = 0.0f;
+    float vignette = 0.0f;
+    int tonemap = 0;
+    int grid_version = 0;  // 回放进度变化也要重置
+};
+
+RenderState make_state(const shadow::UiState& ui, const shadow::PostProcess::Settings& post,
+                       int grid_version) {
+    RenderState s;
+    s.azimuth = ui.azimuth;
+    s.elevation = ui.elevation;
+    s.distance = ui.distance;
+    s.fov = ui.fov;
+    s.view_mode = ui.view_mode;
+    for (int k = 0; k < 3; ++k) {
+        s.tilt[k][0] = ui.light_tilt[k][0];
+        s.tilt[k][1] = ui.light_tilt[k][1];
+        s.light_power[k] = ui.light_power[k];
+    }
+    s.light_radius = ui.light_radius;
+    s.ao_radius = ui.ao_radius;
+    s.soft = ui.soft_samples;
+    s.ao = ui.ao_samples;
+    s.exposure = post.exposure;
+    s.bloom = post.bloom_strength;
+    s.vignette = post.vignette;
+    s.tonemap = post.tonemap ? 1 : 0;
+    s.grid_version = grid_version;
+    return s;
+}
+
+bool same_state(const RenderState& a, const RenderState& b) {
+    auto eq = [](float x, float y) { return std::abs(x - y) < 1e-6f; };
+    if (!eq(a.azimuth, b.azimuth) || !eq(a.elevation, b.elevation) ||
+        !eq(a.distance, b.distance) || !eq(a.fov, b.fov)) {
+        return false;
+    }
+    if (a.view_mode != b.view_mode || a.soft != b.soft || a.ao != b.ao ||
+        a.tonemap != b.tonemap || a.grid_version != b.grid_version) {
+        return false;
+    }
+    if (!eq(a.light_radius, b.light_radius) || !eq(a.ao_radius, b.ao_radius) ||
+        !eq(a.exposure, b.exposure) || !eq(a.bloom, b.bloom) || !eq(a.vignette, b.vignette)) {
+        return false;
+    }
+    for (int k = 0; k < 3; ++k) {
+        if (!eq(a.tilt[k][0], b.tilt[k][0]) || !eq(a.tilt[k][1], b.tilt[k][1]) ||
+            !eq(a.light_power[k], b.light_power[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void reset_interaction(Interaction& st) {
     st.ui.azimuth = 225.0f;
     st.ui.elevation = 16.0f;
@@ -407,6 +477,10 @@ int main(int argc, char** argv) {
     bool verify_pip = false;
     bool verify_ui = false;
     bool verify_replay = false;
+    bool verify_accum = false;
+    int shot_width = 0;
+    int shot_height = 0;
+    int accum_samples = 1;
     float replay_progress_initial = 1.0f;
     bool replay_play_initial = false;
     std::string trace_path;
@@ -493,6 +567,40 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-replay") {
             verify_replay = true;
+            continue;
+        }
+        if (arg == "--shot-size") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --shot-size 缺少取值（形如 1920x1080）\n");
+                return 2;
+            }
+            const std::string spec = argv[++i];
+            const size_t x = spec.find('x');
+            int w = 0;
+            int h = 0;
+            if (x == std::string::npos || !parse_int(spec.substr(0, x), w) ||
+                !parse_int(spec.substr(x + 1), h) || w < 64 || h < 64 || w > 8192 || h > 8192) {
+                std::fprintf(stderr, "错误: --shot-size 取值非法（形如 1920x1080）\n");
+                return 2;
+            }
+            shot_width = w;
+            shot_height = h;
+            continue;
+        }
+        if (arg == "--accum") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --accum 缺少取值\n");
+                return 2;
+            }
+            if (!parse_int(argv[++i], accum_samples) || accum_samples < 1 ||
+                accum_samples > 1024) {
+                std::fprintf(stderr, "错误: --accum 取值非法（1..1024）\n");
+                return 2;
+            }
+            continue;
+        }
+        if (arg == "--verify-accum") {
+            verify_accum = true;
             continue;
         }
         if (arg == "--replay-progress") {
@@ -911,6 +1019,124 @@ int main(int argc, char** argv) {
 
         fbo.destroy();
         marker_renderer.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 渐进累积自检 ----
+    // 判据用"抖动噪声"：同一个画面，换一个抖动相位再渲一次，两帧的差异就是锯齿闪烁。
+    // 累积样本越多，这个差异应该越小（收敛到真值）。
+    if (verify_accum) {
+        const int w = 320;
+        const int h = 240;
+        std::printf("\n===== 渐进累积自检 =====\n");
+        std::printf("分辨率 %dx%d，比较不同抖动相位的两帧差异（= 锯齿闪烁量）\n\n", w, h);
+
+        shadow::Framebuffer ldr;
+        if (!ldr.init(w, h, &error)) {
+            std::fprintf(stderr, "帧缓冲创建失败: %s\n", error.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+        shadow::PostProcess acc_post;
+        if (!acc_post.init(w, h, &error)) {
+            std::fprintf(stderr, "后处理初始化失败: %s\n", error.c_str());
+            ldr.destroy();
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+        shadow::Accumulator acc;
+
+        const shadow::CameraParams camera =
+            make_camera(225.0f, 16.0f, 5.6f, 45.0f, static_cast<float>(w) / h);
+
+        auto halton_pub = [](int index, int base) {
+            float f = 1.0f;
+            float r = 0.0f;
+            int i = index;
+            while (i > 0) {
+                f /= static_cast<float>(base);
+                r += f * static_cast<float>(i % base);
+                i /= base;
+            }
+            return r;
+        };
+
+        // 从第 offset 个抖动相位开始累积 samples 个样本
+        auto render_n = [&](int samples, int offset, std::vector<uint8_t>& out) -> bool {
+            if (!acc.init(w, h, &error)) return false;
+            acc.reset();
+            for (int s = 0; s < samples; ++s) {
+                const int idx = offset + s + 1;
+                const float jx = halton_pub(idx, 2) - 0.5f;
+                const float jy = halton_pub(idx, 3) - 0.5f;
+                acc_post.prepare(w, h);
+                acc_post.bind_scene();
+                glViewport(0, 0, w, h);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                renderer.render(camera, w, h, 0, /*show_room=*/true, room_half, jx, jy);
+                acc.add(acc_post.scene_texture(), w, h);
+            }
+            ldr.bind();
+            glViewport(0, 0, w, h);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            shadow::PostProcess::Settings s;
+            s.exposure = 1.0f;
+            s.bloom_strength = 0.25f;
+            s.vignette = 0.3f;
+            s.tonemap = true;
+            acc_post.apply(w, h, s, acc.texture());
+            read_pixels(w, h, ldr.id(), out);
+            return true;
+        };
+
+        auto mean_abs_diff = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+            double sum = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                sum += std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
+            }
+            return sum / static_cast<double>(a.size());
+        };
+
+        std::vector<uint8_t> s1a, s1b, s16a, s16b, s64a, s64b;
+        bool ok = render_n(1, 0, s1a) && render_n(1, 1, s1b) && render_n(16, 0, s16a) &&
+                  render_n(16, 1, s16b) && render_n(64, 0, s64a) && render_n(64, 1, s64b);
+
+        if (!ok) {
+            std::fprintf(stderr, "累积渲染失败: %s\n", error.c_str());
+            acc.destroy();
+            acc_post.destroy();
+            ldr.destroy();
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        const double d1 = mean_abs_diff(s1a, s1b);
+        const double d16 = mean_abs_diff(s16a, s16b);
+        const double d64 = mean_abs_diff(s64a, s64b);
+        std::printf("  1  个样本：两相位差异 %6.3f 级\n", d1);
+        std::printf("  16 个样本：两相位差异 %6.3f 级\n", d16);
+        std::printf("  64 个样本：两相位差异 %6.3f 级\n", d64);
+        std::printf("  相对 1 样本：16 样本 %.1f%%，64 样本 %.1f%%\n", 100.0 * d16 / (d1 > 1e-9 ? d1 : 1.0),
+                    100.0 * d64 / (d1 > 1e-9 ? d1 : 1.0));
+
+        const bool monotone = (d1 > d16) && (d16 > d64);
+        const bool much_cleaner = (d64 < d1 * 0.35);
+        std::printf("  随样本数单调下降：%s\n", monotone ? "是 ✓" : "否 ✗");
+        std::printf("  64 样本明显更干净（< 1 样本的 35%%）：%s\n", much_cleaner ? "是 ✓" : "否 ✗");
+
+        const bool passed = monotone && much_cleaner;
+        std::printf("\n%s\n", passed ? "渐进累积自检通过" : "渐进累积自检未通过");
+
+        acc.destroy();
+        acc_post.destroy();
+        ldr.destroy();
         renderer.destroy();
         app.shutdown();
         return passed ? 0 : 1;
@@ -1866,6 +2092,26 @@ int main(int argc, char** argv) {
     }
 
     int frame = 0;
+    // 渐进累积器：按渲染尺寸（可能是 --shot-size 指定的高清尺寸）初始化
+    shadow::Accumulator accumulator;
+    bool accum_ready = false;
+    RenderState last_state;
+    auto accum_reset = [&]() {
+        if (accumulator.samples() != 0) accumulator.reset();
+    };
+    // Halton(2,3) 低差异序列：比随机抖动分布更均匀，收敛更快
+    auto halton = [](int index, int base) {
+        float f = 1.0f;
+        float r = 0.0f;
+        int i = index;
+        while (i > 0) {
+            f /= static_cast<float>(base);
+            r += f * static_cast<float>(i % base);
+            i /= base;
+        }
+        return r;
+    };
+
     while (!app.should_close()) {
         app.poll();
 
@@ -1875,6 +2121,16 @@ int main(int argc, char** argv) {
         if (current_width <= 0 || current_height <= 0) break;
         if (current_width != offscreen.width() || current_height != offscreen.height()) {
             if (!offscreen.init(current_width, current_height, &error)) {
+                std::fprintf(stderr, "重建离屏缓冲失败: %s\n", error.c_str());
+                break;
+            }
+        }
+
+        // 渲染尺寸：截图时可以指定比窗口更大的分辨率
+        const int rw = shot_width > 0 ? shot_width : current_width;
+        const int rh = shot_height > 0 ? shot_height : current_height;
+        if (rw != offscreen.width() || rh != offscreen.height()) {
+            if (!offscreen.init(rw, rh, &error)) {
                 std::fprintf(stderr, "重建离屏缓冲失败: %s\n", error.c_str());
                 break;
             }
@@ -1990,53 +2246,96 @@ int main(int argc, char** argv) {
             offscreen.bind();
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
-        } else {
-            // 3D 场景走 HDR 通路：先渲到浮点缓冲，再后处理
-            post.bind_scene();
-            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
         }
 
         if (ortho_view) {
             // 视角②：正交正视图。用居中的正方形视口，避免图像被拉伸
-            const int side = std::min(current_width, current_height);
-            glViewport((current_width - side) / 2, (current_height - side) / 2, side, side);
+            const int side = std::min(rw, rh);
+            glViewport((rw - side) / 2, (rh - side) / 2, side, side);
             renderer.render_shadow(mode - 1, side, side, /*binary=*/false);
-        } else {
-            glViewport(0, 0, current_width, current_height);
-            const shadow::CameraParams camera = make_camera(
-                interaction.ui.azimuth, interaction.ui.elevation, interaction.ui.distance, fov,
-                static_cast<float>(current_width) / static_cast<float>(current_height));
+        } else if (!direct_mode) {
+            // 3D 场景：HDR -> 亚像素抖动 -> 渐进累积 -> 后处理
+            if (!accum_ready || accumulator.width() != rw || accumulator.height() != rh) {
+                if (!accumulator.init(rw, rh, &error)) {
+                    std::fprintf(stderr, "累积缓冲初始化失败: %s\n", error.c_str());
+                    break;
+                }
+                accum_ready = true;
+            }
+
+            // 相机或参数一动就重新开始累积，否则会拖着旧样本造成拖影
+            const RenderState cur_state = make_state(interaction.ui, post_settings, applied_flips);
+            const bool state_changed = !same_state(last_state, cur_state);
+            if (state_changed) accum_reset();
+            last_state = cur_state;
+
+            // 截图时一次累积多个样本；交互时每帧一个
+            const bool shooting = (!screenshot_path.empty() && frame == 0);
+            const int want = shooting ? std::max(1, accum_samples) : 1;
+            const int cap = shooting ? want : 256;  // 交互时累积到 256 个样本就停
+
+            const shadow::CameraParams camera =
+                make_camera(interaction.ui.azimuth, interaction.ui.elevation,
+                            interaction.ui.distance, interaction.ui.fov,
+                            static_cast<float>(rw) / static_cast<float>(rh));
             const bool room = (mode == 0);
-            renderer.render(camera, current_width, current_height, shade_mode, room, room_half);
+
+            unsigned int source_texture = post.scene_texture();
+            if ((state_changed && !shooting) || !interaction.ui.accumulate) {
+                // 相机正在动：累积每帧都会被重置，索性不累积、也不经过累积缓冲，
+                // 直接把场景纹理交给后处理——交互帧率与 S4.3 之前持平。
+                post.prepare(rw, rh);
+                post.bind_scene();
+                glViewport(0, 0, rw, rh);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                renderer.render(camera, rw, rh, shade_mode, room, room_half, 0.0f, 0.0f);
+            } else {
+                for (int s = 0; s < want; ++s) {
+                    if (!shooting && accumulator.samples() >= cap) break;
+                    const int idx = accumulator.samples() + 1;
+                    // Halton(2,3) 抖动：一个像素内的低差异分布
+                    const float jx = halton(idx, 2) - 0.5f;
+                    const float jy = halton(idx, 3) - 0.5f;
+
+                    post.prepare(rw, rh);  // 必须先对齐尺寸，否则场景纹理会在渲染后被重建
+                    post.bind_scene();
+                    glViewport(0, 0, rw, rh);
+                    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    renderer.render(camera, rw, rh, shade_mode, room, room_half, jx, jy);
+                    accumulator.add(post.scene_texture(), rw, rh);
+                }
+                source_texture = accumulator.texture();
+            }
+
+            // 合成到 LDR 缓冲（色调映射 + 泛光 + 渐晕）
+            offscreen.bind();
+            glViewport(0, 0, rw, rh);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            post.apply(rw, rh, post_settings, source_texture);
+            if (accum_ready) interaction.ui.accum_now = accumulator.samples();
         }
 
         if (!direct_mode) {
-            if (!ortho_view) {
-                // 合成到 LDR 缓冲（色调映射 + 泛光 + 渐晕）
-                offscreen.bind();
-                glViewport(0, 0, current_width, current_height);
-                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-                glClear(GL_COLOR_BUFFER_BIT);
-                post.apply(current_width, current_height, post_settings);
-            }
-
-            // UI 也画进离屏缓冲：这样 --screenshot 截出来的图会带上界面
-            if (ui_enabled) {
+            // UI 也画进离屏缓冲：这样 --screenshot 截出来的图会带上界面。
+            // 高分辨率截图时不画 UI：ImGui 的坐标系跟着窗口走，画进更大的缓冲会错位。
+            if (ui_enabled && rw == current_width && rh == current_height) {
                 ImGui::Render();
                 offscreen.bind();
-                glViewport(0, 0, current_width, current_height);
+                glViewport(0, 0, rw, rh);
                 ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             }
 
             std::vector<uint8_t> rgb;
             if ((!screenshot_path.empty() && frame == 0) || !record_dir.empty()) {
-                read_pixels(current_width, current_height, offscreen.id(), rgb);
+                read_pixels(rw, rh, offscreen.id(), rgb);
             }
             if (!screenshot_path.empty() && frame == 0) {
-                if (write_png(screenshot_path, current_width, current_height, rgb)) {
-                    std::printf("已写出截图: %s（%dx%d）\n", screenshot_path.c_str(), current_width,
-                                current_height);
+                if (write_png(screenshot_path, rw, rh, rgb)) {
+                    std::printf("已写出截图: %s（%dx%d，%d 个累积样本）\n", screenshot_path.c_str(), rw,
+                                rh, accumulator.samples());
                 } else {
                     std::fprintf(stderr, "警告: 截图写入失败 %s\n", screenshot_path.c_str());
                 }
@@ -2044,14 +2343,17 @@ int main(int argc, char** argv) {
             if (!record_dir.empty()) {
                 char name[512];
                 std::snprintf(name, sizeof(name), "%s/frame_%04d.png", record_dir.c_str(), frame);
-                if (!write_png(name, current_width, current_height, rgb)) {
+                if (!write_png(name, rw, rh, rgb)) {
                     std::fprintf(stderr, "警告: 录制帧写入失败 %s\n", name);
                 }
             }
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen.id());
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glBlitFramebuffer(0, 0, current_width, current_height, 0, 0, current_width,
-                              current_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            // 渲染分辨率与窗口一致时才 blit 到屏幕；高分辨率截图不闪屏
+            if (rw == current_width && rh == current_height) {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen.id());
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                glBlitFramebuffer(0, 0, rw, rh, 0, 0, current_width, current_height,
+                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            }
         }
 
         // ---- direct 模式下 UI 直接画到默认帧缓冲 ----
@@ -2073,7 +2375,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "警告: 存在未处理的 GL 错误 0x%x\n", gl_error);
     }
 
-    if ((demo_mode || replay_loaded) && frame > 0) {
+    if ((demo_mode || replay_loaded || frames > 0) && frame > 0) {
         const double elapsed =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - demo_begin).count();
         std::printf("共渲染 %d 帧，用时 %.2f 秒，平均帧率 %.1f FPS\n", frame, elapsed,

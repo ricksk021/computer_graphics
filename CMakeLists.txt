@@ -111,7 +111,8 @@ add_executable(shadow_studio
     src/render/voxel_renderer.cpp
     src/render/dda_reference.cpp
     src/render/post_process.cpp
-    src/render/pip.cpp)
+    src/render/pip.cpp
+    src/render/accumulate.cpp)
 target_link_libraries(shadow_studio PRIVATE shadow_core)
 
 # ---------------------------------------------------------------- OpenGL 依赖
