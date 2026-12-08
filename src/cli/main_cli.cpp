@@ -1,15 +1,19 @@
-// 命令行工具：目前包含目标图生成与（后续的）体素逆求解。
+// 命令行工具：目标图生成与体素逆求解。
 // 无 OpenGL 依赖，可在纯终端环境运行（批量实验靠它）。
 #include "core/io.h"
 #include "core/png.h"
 #include "core/target_gen.h"
 #include "core/version.h"
+#include "solver/optimizer.h"
+#include "solver/solver.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -20,7 +24,8 @@ void print_usage() {
     std::printf("用法:\n");
     std::printf("  shadow_solver <子命令> [选项]\n\n");
     std::printf("子命令:\n");
-    std::printf("  gen-targets   生成目标图（.tgt）与预览 PNG\n\n");
+    std::printf("  gen-targets   生成目标图（.tgt）与预览 PNG\n");
+    std::printf("  solve         由目标图求解体素模型\n\n");
     std::printf("gen-targets 选项:\n");
     std::printf("  --preset <名>   预设组合（默认 demo）\n");
     std::printf("                  可用: %s\n", shadow::gen::preset_names());
@@ -28,11 +33,19 @@ void print_usage() {
     std::printf("  --seed <整数>   随机种子（默认 0），同种子结果必然一致\n");
     std::printf("  --out <目录>    输出目录（默认 assets/targets）\n");
     std::printf("  --font <路径>   指定字体；省略则在常见系统字体里自动查找\n\n");
+    std::printf("solve 选项:\n");
+    std::printf("  --target <文件>   目标图（.tgt），必填\n");
+    std::printf("  --res <整数>      网格边长（默认 64）\n");
+    std::printf("  --sweeps <整数>   每次重启最多扫描多少遍（默认 64）\n");
+    std::printf("  --restarts <整数> 最多重启几次（默认 8）\n");
+    std::printf("  --seed <整数>     随机种子（默认 0）\n");
+    std::printf("  --out <文件>      输出的 .vox 文件（默认 out.vox）\n");
+    std::printf("  --csv <文件>      输出收敛曲线 CSV（可选）\n");
+    std::printf("  --preview <文件>  输出对比图 PNG：每行 [目标 | 实际影子]（可选）\n\n");
     std::printf("通用选项:\n");
     std::printf("  -h, --help      显示本帮助\n");
     std::printf("  -v, --version   显示版本信息\n\n");
-    std::printf("说明: .tgt 与预览 PNG 中，白色（255）= 期望出现影子的区域。\n");
-    std::printf("      体素逆求解功能将在 S1.7 实装。\n");
+    std::printf("说明: .tgt 与预览图中，白色（255）= 期望出现影子的区域。\n");
 }
 
 // 解析一个需要取值的选项；失败返回 false
@@ -157,12 +170,222 @@ int cmd_gen_targets(int argc, char** argv) {
     return 0;
 }
 
+// 对比图：K 行 × 2 列，每行是 [目标图 | 实际影子]
+shadow::Image make_comparison_sheet(const shadow::TargetSet& targets,
+                                    const std::vector<shadow::Image>& shadows, int gap = 6) {
+    const int n = static_cast<int>(targets.count());
+    const int w = targets.width();
+    const int h = targets.height();
+    shadow::Image sheet(2 * w + gap, n * h + (n - 1) * gap, 1, 32);
+
+    for (int k = 0; k < n; ++k) {
+        const int oy = k * (h + gap);
+        // 左：目标
+        const shadow::Image& t = targets.view(static_cast<size_t>(k));
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) sheet.set(x, oy + y, t.get(x, y));
+        }
+        // 右：实际影子
+        if (static_cast<size_t>(k) < shadows.size()) {
+            const shadow::Image& s = shadows[static_cast<size_t>(k)];
+            for (int y = 0; y < h && y < s.height(); ++y) {
+                for (int x = 0; x < w && x < s.width(); ++x) {
+                    sheet.set(w + gap + x, oy + y, s.get(x, y));
+                }
+            }
+        }
+    }
+    return sheet;
+}
+
+int cmd_solve(int argc, char** argv) {
+    std::string target_path;
+    std::string out_path = "out.vox";
+    std::string csv_path;
+    std::string preview_path;
+    int res = 64;
+    int sweeps = 64;
+    int restarts = 8;
+    unsigned long seed = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            print_usage();
+            return 0;
+        }
+        std::string value;
+        if (arg == "--target") {
+            if (!take_value(argc, argv, i, "--target", target_path)) return 2;
+        } else if (arg == "--out") {
+            if (!take_value(argc, argv, i, "--out", out_path)) return 2;
+        } else if (arg == "--csv") {
+            if (!take_value(argc, argv, i, "--csv", csv_path)) return 2;
+        } else if (arg == "--preview") {
+            if (!take_value(argc, argv, i, "--preview", preview_path)) return 2;
+        } else if (arg == "--res") {
+            if (!take_value(argc, argv, i, "--res", value)) return 2;
+            if (!parse_int(value, res) || res <= 0 || res > 512) {
+                std::fprintf(stderr, "错误: --res 取值非法（1..512）: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--sweeps") {
+            if (!take_value(argc, argv, i, "--sweeps", value)) return 2;
+            if (!parse_int(value, sweeps) || sweeps <= 0) {
+                std::fprintf(stderr, "错误: --sweeps 取值非法: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--restarts") {
+            if (!take_value(argc, argv, i, "--restarts", value)) return 2;
+            if (!parse_int(value, restarts) || restarts <= 0) {
+                std::fprintf(stderr, "错误: --restarts 取值非法: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--seed") {
+            if (!take_value(argc, argv, i, "--seed", value)) return 2;
+            if (!parse_ulong(value, seed)) {
+                std::fprintf(stderr, "错误: --seed 取值非法: %s\n", value.c_str());
+                return 2;
+            }
+        } else {
+            std::fprintf(stderr, "错误: 未知参数 %s（试试 --help）\n", arg.c_str());
+            return 2;
+        }
+    }
+
+    if (target_path.empty()) {
+        std::fprintf(stderr, "错误: 必须用 --target 指定目标图（.tgt）\n");
+        return 2;
+    }
+
+    shadow::TargetSet targets;
+    const shadow::io::Result loaded = shadow::io::load_tgt(target_path, targets);
+    if (!loaded.ok()) {
+        std::fprintf(stderr, "读取目标图失败: %s\n", loaded.message.c_str());
+        return 1;
+    }
+    if (targets.count() == 0 || targets.count() > 3) {
+        std::fprintf(stderr, "错误: 目标图视图数必须为 1..3，实际 %zu\n", targets.count());
+        return 1;
+    }
+
+    // 视图 k 依次对应 X / Y / Z 三面墙
+    std::vector<shadow::Axis> axes;
+    const shadow::Axis all_axes[3] = {shadow::Axis::X, shadow::Axis::Y, shadow::Axis::Z};
+    for (size_t k = 0; k < targets.count(); ++k) axes.push_back(all_axes[k]);
+
+    shadow::Solver solver;
+    std::string error;
+    if (!solver.setup(res, res, res, axes, targets, &error)) {
+        std::fprintf(stderr, "求解器初始化失败: %s\n", error.c_str());
+        return 1;
+    }
+    for (size_t k = 0; k < solver.view_count(); ++k) {
+        const size_t empty = solver.projector().empty_footprint_count(k);
+        if (empty > 0) {
+            std::fprintf(stderr,
+                         "警告: 视图 %zu 有 %zu 个体素足迹为空（目标图分辨率低于网格），"
+                         "这些体素在该视图中不可见\n",
+                         k, empty);
+        }
+    }
+
+    shadow::OptimizeOptions options;
+    options.max_sweeps_per_restart = sweeps;
+    options.max_restarts = restarts;
+    options.seed = static_cast<uint32_t>(seed);
+
+    std::printf("求解: %s\n", target_path.c_str());
+    std::printf("  网格 %d³，视图 %zu，目标图 %dx%d\n", res, targets.count(), targets.width(),
+                targets.height());
+
+    const auto started = std::chrono::steady_clock::now();
+    shadow::Optimizer optimizer(solver);
+    const shadow::OptimizeResult result = optimizer.run(options);
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+
+    const double pixels = static_cast<double>(targets.count()) * targets.width() * targets.height();
+    const double error_ratio = pixels > 0 ? static_cast<double>(result.best_energy) / pixels : 0.0;
+
+    std::printf("  初始能量 %lld（误差 %.2f%%）\n", (long long)result.initial_energy,
+                100.0 * static_cast<double>(result.initial_energy) / pixels);
+    std::printf("  最终能量 %lld（误差 %.2f%%）\n", (long long)result.best_energy,
+                100.0 * error_ratio);
+    std::printf("  重启 %d 次，扫描 %d 遍，翻转 %lld 次，耗时 %.2f 秒\n", result.restarts_executed,
+                result.sweeps, result.flips, seconds);
+    std::printf("  占据体素 %zu / %zu\n", solver.occupied_count(), solver.voxel_count());
+
+    for (size_t k = 0; k < solver.view_count(); ++k) {
+        // 覆盖率对比是判断"结果是否合理"的第一手数据：
+        // 若两者差距很大，说明影子形状本身就错了，而不是边缘细节问题。
+        size_t target_on = 0;
+        for (size_t p = 0; p < static_cast<size_t>(targets.width()) * targets.height(); ++p) {
+            if (solver.target(k, p)) ++target_on;
+        }
+        size_t shadow_on = 0;
+        for (size_t p = 0; p < static_cast<size_t>(solver.image_width()) * solver.image_height();
+             ++p) {
+            if (solver.shadow(k, p)) ++shadow_on;
+        }
+        const double total = static_cast<double>(targets.width()) * targets.height();
+        std::printf("  视图 %zu: 目标覆盖 %.1f%%，影子覆盖 %.1f%%，错配 %zu / %zu\n", k,
+                    100.0 * static_cast<double>(target_on) / total,
+                    100.0 * static_cast<double>(shadow_on) / total, solver.view_error(k),
+                    static_cast<size_t>(targets.width()) * targets.height());
+    }
+
+    shadow::VoxelGrid grid;
+    solver.to_voxel_grid(grid);
+    const shadow::io::Result saved = shadow::io::save_vox(out_path, grid);
+    if (!saved.ok()) {
+        std::fprintf(stderr, "保存体素文件失败: %s\n", saved.message.c_str());
+        return 1;
+    }
+    std::printf("已写出体素文件: %s\n", out_path.c_str());
+
+    if (!csv_path.empty()) {
+        std::FILE* f = std::fopen(csv_path.c_str(), "w");
+        if (!f) {
+            std::fprintf(stderr, "无法写入 CSV: %s\n", csv_path.c_str());
+            return 1;
+        }
+        std::fprintf(f, "# res=%d views=%zu image=%dx%d seed=%lu sweeps=%d restarts=%d\n", res,
+                     targets.count(), targets.width(), targets.height(), seed, sweeps, restarts);
+        std::fprintf(f, "sweep,restart,energy,error_ratio\n");
+        for (const auto& sample : result.curve) {
+            std::fprintf(f, "%d,%d,%lld,%.6f\n", sample.sweep, sample.restart,
+                         (long long)sample.energy, static_cast<double>(sample.energy) / pixels);
+        }
+        std::fclose(f);
+        std::printf("已写出收敛曲线: %s\n", csv_path.c_str());
+    }
+
+    if (!preview_path.empty()) {
+        std::vector<shadow::Image> shadows;
+        for (size_t k = 0; k < solver.view_count(); ++k) {
+            shadow::Image img;
+            solver.shadow_to_image(k, img);
+            shadows.push_back(std::move(img));
+        }
+        const shadow::Image sheet = make_comparison_sheet(targets, shadows);
+        if (!shadow::save_png(preview_path, sheet)) {
+            std::fprintf(stderr, "保存对比图失败: %s\n", preview_path.c_str());
+            return 1;
+        }
+        std::printf("已写出对比图: %s（左列=目标，右列=实际影子）\n", preview_path.c_str());
+    }
+
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc >= 2) {
         const std::string cmd = argv[1];
         if (cmd == "gen-targets") return cmd_gen_targets(argc - 1, argv + 1);
+        if (cmd == "solve") return cmd_solve(argc - 1, argv + 1);
         if (cmd == "-h" || cmd == "--help") {
             print_usage();
             return 0;

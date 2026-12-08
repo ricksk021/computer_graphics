@@ -182,6 +182,15 @@ void Solver::to_voxel_grid(VoxelGrid& out) const {
     out = std::move(grid);
 }
 
+bool Solver::set_occupancy(const std::vector<uint8_t>& values) {
+    if (!valid_ || values.size() != occ_.size()) return false;
+    for (size_t i = 0; i < values.size(); ++i) {
+        occ_[i] = normalize(values[i]);
+    }
+    recompute_energy();
+    return true;
+}
+
 void Solver::shadow_to_image(size_t k, Image& out) const {
     if (!valid_ || k >= views_.size()) {
         out = Image();

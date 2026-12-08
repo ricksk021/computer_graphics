@@ -93,6 +93,11 @@ public:
     // 导出某视图的"实际影子"为图像（0 或 255），供预览与对拍
     void shadow_to_image(size_t k, Image& out) const;
 
+    // 占据状态的快照与恢复（优化器做"保留最优解 + 扰动重启"时要用）。
+    // set_occupancy 会校验尺寸并完整重算内部状态，因此不会引入漂移。
+    std::vector<uint8_t> occupancy() const { return occ_; }
+    bool set_occupancy(const std::vector<uint8_t>& values);
+
 private:
     Projector projector_;
     std::vector<ViewSpec> views_;  // 冗余保存一份，省去频繁访问 projector_

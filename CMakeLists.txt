@@ -41,6 +41,7 @@ add_library(shadow_core STATIC
     src/core/target_gen.cpp
     src/solver/projector.cpp
     src/solver/solver.cpp
+    src/solver/optimizer.cpp
 )
 target_include_directories(shadow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(shadow_core PUBLIC stb)
@@ -63,6 +64,10 @@ add_test(NAME projector COMMAND test_projector)
 add_executable(test_solver tests/test_solver.cpp)
 target_link_libraries(test_solver PRIVATE shadow_core)
 add_test(NAME solver COMMAND test_solver)
+
+add_executable(test_optimizer tests/test_optimizer.cpp)
+target_link_libraries(test_optimizer PRIVATE shadow_core)
+add_test(NAME optimizer COMMAND test_optimizer)
 
 # ---------------------------------------------------------------- 命令行求解器
 add_executable(shadow_solver src/cli/main_cli.cpp)
