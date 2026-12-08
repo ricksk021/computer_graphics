@@ -10,6 +10,7 @@
 #include "solver/solver.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +28,7 @@ void print_usage() {
     std::printf("  shadow_solver <子命令> [选项]\n\n");
     std::printf("子命令:\n");
     std::printf("  gen-targets   生成目标图（.tgt）与预览 PNG\n");
+    std::printf("  gen-solid     由已知三维形体投影出目标图（按定义可解）\n");
     std::printf("  solve         由目标图求解体素模型\n\n");
     std::printf("gen-targets 选项:\n");
     std::printf("  --preset <名>   预设组合（默认 demo）\n");
@@ -52,7 +54,14 @@ void print_usage() {
     std::printf("  --seed <整数>     随机种子（默认 0）\n");
     std::printf("  --out <文件>      输出的 .vox 文件（默认 out.vox）\n");
     std::printf("  --csv <文件>      输出收敛曲线 CSV（可选）\n");
-    std::printf("  --preview <文件>  输出对比图 PNG：每行 [目标 | 实际影子]（可选）\n\n");
+    std::printf("  --preview <文件>  输出对比图 PNG：每行 [目标 | 实际影子]（可选）\n");
+    std::printf("  --dump-shadows <目录>  每个视图的实际影子单独存为 shadow_k.png（可选）\n");
+    std::printf("  --repeat <整数>   跑 N 个种子取总能量最低者（默认 1）\n\n");
+    std::printf("gen-solid 选项:\n");
+    std::printf("  --shape <名>      形体：sphere / torus / cross（默认 sphere）\n");
+    std::printf("  --res <整数>      真值体素网格边长（默认 64）\n");
+    std::printf("  --size <像素>     输出目标图边长（默认 128）\n");
+    std::printf("  --out <目录>      输出目录（默认 assets/targets）\n\n");
     std::printf("通用选项:\n");
     std::printf("  -h, --help      显示本帮助\n");
     std::printf("  -v, --version   显示版本信息\n\n");
@@ -227,6 +236,8 @@ int cmd_solve(int argc, char** argv) {
     int prune = 0;
     unsigned long min_component = 0;
     int post = 0;
+    int repeat = 1;
+    std::string shadows_dir;
     unsigned long seed = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -250,10 +261,10 @@ int cmd_solve(int argc, char** argv) {
                 std::fprintf(stderr, "错误: --res 取值非法（1..512）: %s\n", value.c_str());
                 return 2;
             }
-        } else if (arg == "--sweeps") {
-            if (!take_value(argc, argv, i, "--sweeps", value)) return 2;
+        } else if (arg == "--sweeps" || arg == "--iters") {
+            if (!take_value(argc, argv, i, arg.c_str(), value)) return 2;
             if (!parse_int(value, sweeps) || sweeps <= 0) {
-                std::fprintf(stderr, "错误: --sweeps 取值非法: %s\n", value.c_str());
+                std::fprintf(stderr, "错误: %s 取值非法: %s\n", arg.c_str(), value.c_str());
                 return 2;
             }
             sweeps_given = true;
@@ -308,6 +319,14 @@ int cmd_solve(int argc, char** argv) {
                 std::fprintf(stderr, "错误: --post 取值非法: %s\n", value.c_str());
                 return 2;
             }
+        } else if (arg == "--repeat") {
+            if (!take_value(argc, argv, i, "--repeat", value)) return 2;
+            if (!parse_int(value, repeat) || repeat <= 0 || repeat > 256) {
+                std::fprintf(stderr, "错误: --repeat 取值非法（1..256）: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--dump-shadows") {
+            if (!take_value(argc, argv, i, "--dump-shadows", shadows_dir)) return 2;
         } else if (arg == "--seed") {
             if (!take_value(argc, argv, i, "--seed", value)) return 2;
             if (!parse_ulong(value, seed)) {
@@ -389,7 +408,38 @@ int cmd_solve(int argc, char** argv) {
         std::printf("\n");
     }
 
-    const shadow::MultiresOutcome outcome = shadow::solve_multires(axes, targets, mopt);
+    shadow::MultiresOutcome outcome;
+    if (repeat <= 1) {
+        outcome = shadow::solve_multires(axes, targets, mopt);
+    } else {
+        // 多个种子各跑一遍，取总能量最低的。正则化之后地形更崎岖，
+        // 不同种子的结果差异明显（实测视觉质量也不同），多试几次比调权重更有效。
+        int64_t best_energy = 0;
+        int best_run = -1;
+        for (int r = 0; r < repeat; ++r) {
+            shadow::MultiresOptions trial_options = mopt;
+            trial_options.seed = mopt.seed + static_cast<uint32_t>(r) * 100003u;
+            shadow::MultiresOutcome trial = shadow::solve_multires(axes, targets, trial_options);
+            if (!trial.ok) {
+                std::fprintf(stderr, "  第 %d 次运行失败: %s\n", r + 1, trial.error.c_str());
+                continue;
+            }
+            const int64_t energy = trial.levels.back().energy_after;
+            std::printf("  第 %d/%d 次（seed %u）：总能量 %lld\n", r + 1, repeat, trial_options.seed,
+                        (long long)energy);
+            if (best_run < 0 || energy < best_energy) {
+                best_run = r;
+                best_energy = energy;
+                outcome = std::move(trial);
+            }
+        }
+        if (best_run < 0) {
+            std::fprintf(stderr, "错误: 全部 %d 次运行都失败了\n", repeat);
+            return 1;
+        }
+        std::printf("  采用第 %d 次的结果（总能量 %lld）\n", best_run + 1, (long long)best_energy);
+    }
+
     if (!outcome.ok) {
         std::fprintf(stderr, "求解失败: %s\n", outcome.error.c_str());
         return 1;
@@ -510,15 +560,180 @@ int cmd_solve(int argc, char** argv) {
         std::printf("已写出对比图: %s（左列=目标，右列=实际影子）\n", preview_path.c_str());
     }
 
+    if (!shadows_dir.empty()) {
+        std::error_code ec;
+        fs::create_directories(shadows_dir, ec);
+        bool all_ok = true;
+        for (size_t k = 0; k < final_solver.view_count(); ++k) {
+            shadow::Image img;
+            final_solver.shadow_to_image(k, img);
+            const std::string p =
+                (fs::path(shadows_dir) / ("shadow_" + std::to_string(k) + ".png")).string();
+            if (!shadow::save_png(p, img)) {
+                std::fprintf(stderr, "保存三视图失败: %s\n", p.c_str());
+                all_ok = false;
+            }
+        }
+        if (all_ok) {
+            std::printf("已写出三视图: %s/shadow_0..%zu.png\n", shadows_dir.c_str(),
+                        final_solver.view_count() - 1);
+        }
+    }
+
+    return 0;
+}
+
+// 由已知三维形体投影出三视图，得到一组**按定义可解**的目标图。
+//
+// 用途有两个：
+//   1. 验证求解器在自洽目标上的表现（这类目标存在精确解，误差应接近 0）；
+//   2. 演示时想要"影子几乎完美"的效果，就该用这种目标，而不是三张互不相容的图。
+int cmd_gen_solid(int argc, char** argv) {
+    std::string shape = "sphere";
+    std::string out_dir = "assets/targets";
+    int res = 64;
+    int size = 128;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            print_usage();
+            return 0;
+        }
+        std::string value;
+        if (arg == "--shape") {
+            if (!take_value(argc, argv, i, "--shape", value)) return 2;
+            shape = value;
+        } else if (arg == "--out") {
+            if (!take_value(argc, argv, i, "--out", out_dir)) return 2;
+        } else if (arg == "--res") {
+            if (!take_value(argc, argv, i, "--res", value)) return 2;
+            if (!parse_int(value, res) || res <= 0 || res > 512) {
+                std::fprintf(stderr, "错误: --res 取值非法（1..512）: %s\n", value.c_str());
+                return 2;
+            }
+        } else if (arg == "--size") {
+            if (!take_value(argc, argv, i, "--size", value)) return 2;
+            if (!parse_int(value, size) || size <= 0 || size > shadow::io::kMaxDim) {
+                std::fprintf(stderr, "错误: --size 取值非法（1..%d）: %s\n", shadow::io::kMaxDim,
+                             value.c_str());
+                return 2;
+            }
+        } else {
+            std::fprintf(stderr, "错误: 未知参数 %s（试试 --help）\n", arg.c_str());
+            return 2;
+        }
+    }
+
+    if (shape != "sphere" && shape != "torus" && shape != "cross") {
+        std::fprintf(stderr, "错误: 未知形体 %s（可用: sphere, torus, cross）\n", shape.c_str());
+        return 2;
+    }
+
+    // ---- 生成占据状态（归一化坐标 [-1,1]）----
+    const size_t total = static_cast<size_t>(res) * res * res;
+    std::vector<uint8_t> occ(total, 0);
+    const double c = (res - 1) * 0.5;
+    for (int z = 0; z < res; ++z) {
+        const double pz = (z - c) / c;
+        for (int y = 0; y < res; ++y) {
+            const double py = (y - c) / c;
+            for (int x = 0; x < res; ++x) {
+                const double px = (x - c) / c;
+                bool inside = false;
+                if (shape == "sphere") {
+                    inside = px * px + py * py + pz * pz <= 0.62 * 0.62;
+                } else if (shape == "torus") {
+                    const double radial = std::sqrt(px * px + py * py) - 0.52;
+                    inside = radial * radial + pz * pz <= 0.26 * 0.26;
+                } else {  // cross
+                    const double bar = 0.22;
+                    const double reach = 0.72;
+                    const int hits = (std::abs(px) <= bar && std::abs(py) <= reach &&
+                                      std::abs(pz) <= reach) +
+                                     (std::abs(py) <= bar && std::abs(px) <= reach &&
+                                      std::abs(pz) <= reach) +
+                                     (std::abs(pz) <= bar && std::abs(px) <= reach &&
+                                      std::abs(py) <= reach);
+                    inside = hits > 0;
+                }
+                if (inside) occ[(static_cast<size_t>(z) * res + y) * res + x] = 1;
+            }
+        }
+    }
+
+    // ---- 投影出三视图 ----
+    const std::vector<shadow::ViewSpec> views = {{shadow::Axis::X, size, size},
+                                                 {shadow::Axis::Y, size, size},
+                                                 {shadow::Axis::Z, size, size}};
+    shadow::Projector projector;
+    std::string perr;
+    if (!projector.build(res, res, res, views, &perr)) {
+        std::fprintf(stderr, "投影表构建失败: %s\n", perr.c_str());
+        return 1;
+    }
+
+    shadow::TargetSet targets(size, size, 1);
+    for (size_t k = 0; k < 3; ++k) {
+        shadow::Image view(size, size, 1, 0);
+        for (size_t v = 0; v < total; ++v) {
+            if (!occ[v]) continue;
+            for (size_t i = projector.begin(k, v); i < projector.end(k, v); ++i) {
+                view.bytes()[projector.pixels()[i]] = 255;
+            }
+        }
+        targets.add(std::move(view));
+    }
+
+    // ---- 落盘 ----
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+    if (ec && !fs::exists(out_dir)) {
+        std::fprintf(stderr, "错误: 无法创建输出目录 %s\n", out_dir.c_str());
+        return 1;
+    }
+
+    const std::string tgt_path = (fs::path(out_dir) / (shape + ".tgt")).string();
+    const shadow::io::Result saved = shadow::io::save_tgt(tgt_path, targets);
+    if (!saved.ok()) {
+        std::fprintf(stderr, "保存目标图失败: %s\n", saved.message.c_str());
+        return 1;
+    }
+
+    // 同时保存"真值"体素，便于后续与求解结果对照
+    shadow::VoxelGrid grid(res, res, res, 1, 0);
+    for (size_t v = 0; v < total; ++v) grid.bytes()[v] = occ[v] ? 255 : 0;
+    const std::string truth_path = (fs::path(out_dir) / (shape + "_truth.vox")).string();
+    const shadow::io::Result truth_saved = shadow::io::save_vox(truth_path, grid);
+    if (!truth_saved.ok()) {
+        std::fprintf(stderr, "保存真值体素失败: %s\n", truth_saved.message.c_str());
+        return 1;
+    }
+
+    const std::string preview_path = (fs::path(out_dir) / (shape + "_preview.png")).string();
+    const shadow::Image sheet = shadow::gen::make_contact_sheet(targets);
+    if (!shadow::save_png(preview_path, sheet)) {
+        std::fprintf(stderr, "保存预览失败: %s\n", preview_path.c_str());
+        return 1;
+    }
+
+    size_t ones = 0;
+    for (uint8_t v : occ) {
+        if (v) ++ones;
+    }
+    std::printf("形体 %s：%d³，占据体素 %zu / %zu\n", shape.c_str(), res, ones, total);
+    std::printf("已写出:\n  %s\n  %s\n  %s\n", tgt_path.c_str(), truth_path.c_str(),
+                preview_path.c_str());
+    std::printf("（这组目标由图投影而来，按定义可解，求解误差应接近 0）\n");
     return 0;
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    if (argc >= 2) {
+int main(int argc, char** argv) {    if (argc >= 2) {
         const std::string cmd = argv[1];
         if (cmd == "gen-targets") return cmd_gen_targets(argc - 1, argv + 1);
+        if (cmd == "gen-solid") return cmd_gen_solid(argc - 1, argv + 1);
         if (cmd == "solve") return cmd_solve(argc - 1, argv + 1);
         if (cmd == "-h" || cmd == "--help") {
             print_usage();
