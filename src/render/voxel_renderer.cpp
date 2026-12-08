@@ -140,7 +140,53 @@ uniform vec3  uCamRight;
 uniform vec3  uCamUp;
 uniform float uTanHalfFov;
 uniform float uAspect;
-uniform int   uShadeMode;   // 0 = 光照，1 = 纯色，2 = 法线可视化，3 = 梯度模长
+uniform int   uShadeMode;   // 0 = 光照，1 = 纯色，2 = 法线可视化，3 = 表面点
+uniform int   uShowRoom;    // 1 = 显示三面墙与地面
+uniform float uRoomHalf;    // 房间半尺寸
+
+// 沿轴查找是否有占据体素挡光（与 CPU 投影器同一规则，只是按格查表）
+bool occluded_along(int axis, ivec2 idx, ivec3 n) {
+    const int MAXN = 512;
+    if (axis == 0) {
+        for (int x = n.x - 1; x >= 0 && x < MAXN; --x)
+            if (texelFetch(uVoxels, ivec3(x, idx.x, idx.y), 0).r > 0.5) return true;
+    } else if (axis == 1) {
+        for (int y = n.y - 1; y >= 0 && y < MAXN; --y)
+            if (texelFetch(uVoxels, ivec3(idx.x, y, idx.y), 0).r > 0.5) return true;
+    } else {
+        for (int z = n.z - 1; z >= 0 && z < MAXN; --z)
+            if (texelFetch(uVoxels, ivec3(idx.x, idx.y, z), 0).r > 0.5) return true;
+    }
+    return false;
+}
+
+// 墙面着色：axis 指明这面墙接收哪个轴向光的影子
+// axis 0 -> +x 墙，axis 2 -> +z 墙，axis 1 -> 地面（竖直方向的灯）
+vec3 shade_wall(int axis, vec3 p) {
+    ivec3 n3 = ivec3(uGridRes);
+    ivec2 idx;
+    if (axis == 0) {
+        idx = ivec2(int(floor((p.y + 1.0) * 0.5 * uGridRes.y)),
+                    int(floor((p.z + 1.0) * 0.5 * uGridRes.z)));
+    } else if (axis == 1) {
+        idx = ivec2(int(floor((p.x + 1.0) * 0.5 * uGridRes.x)),
+                    int(floor((p.z + 1.0) * 0.5 * uGridRes.z)));
+    } else {
+        idx = ivec2(int(floor((p.x + 1.0) * 0.5 * uGridRes.x)),
+                    int(floor((p.y + 1.0) * 0.5 * uGridRes.y)));
+    }
+    idx = clamp(idx, ivec2(0), ivec2(n3.x - 1, n3.y - 1));
+
+    bool shadowed = occluded_along(axis, idx, n3);
+
+    // 墙面/地面的微弱纵向明暗，给房间一点体积感
+    float ambient = 0.26 + 0.14 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 base = (axis == 1) ? vec3(0.72, 0.70, 0.66) : vec3(0.86, 0.84, 0.80);
+    if (shadowed) {
+        return base * (ambient * 0.42);  // 影子里只剩很暗的环境光
+    }
+    return base * ambient;
+}
 
 // 除零保护：分量为 0 时返回一个极大的值，保证该轴永远不会被选中
 vec3 safe_div(vec3 a, vec3 b) {
@@ -170,12 +216,13 @@ void main() {
     float tEnter = max(max(tmin.x, tmin.y), tmin.z);
     float tExit  = min(min(tmax.x, tmax.y), tmax.z);
 
-    if (tExit <= max(tEnter, 0.0)) {
-        FragColor = vec4(background, 1.0);
-        return;
-    }
+    bool box_valid = (tExit > max(tEnter, 0.0));
     tEnter = max(tEnter, 0.0);
 
+    bool hit = false;
+    float tHit = 0.0;
+
+    if (box_valid) {
     // 进入点：世界 -> [0,1]
     vec3 p = (ro + rd * tEnter + 1.0) * 0.5;
     vec3 dir01 = rd * 0.5;
@@ -191,8 +238,6 @@ void main() {
     vec3 nextBoundary = (vec3(cell) + max(vec3(stp), vec3(0.0))) / uGridRes;
     vec3 tMax = safe_div(nextBoundary - p, dir01);
 
-    bool hit = false;
-    float tHit = tEnter;
     const int MAX_STEPS = 768;  // 覆盖到 256³ 网格的对角线
     for (int i = 0; i < MAX_STEPS; ++i) {
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, N))) break;
@@ -211,6 +256,50 @@ void main() {
             cell.z += stp.z;
             tMax.z += tDelta.z;
         }
+    }
+
+    }  // if (box_valid)
+
+    // ---- 房间：三面墙 + 地面（解析平面）----
+    // 正交光下影子形状与墙的距离无关，所以墙放远一点只是为了视觉上不贴着雕塑；
+    // 但影子的查表必须仍用 [-1,1]³ 的归一化坐标，才能和 CPU 投影器的结果一致。
+    float tWall = 1e30;
+    int wall_axis = -2;  // -1 = 地面，0/1/2 = 对应轴向的墙
+    if (uShowRoom == 1) {
+        float R = uRoomHalf;
+        float floor_y = -1.35;
+
+        if (abs(rd.x) > 1e-6) {
+            float t = (R - ro.x) / rd.x;
+            if (t > 0.0 && t < tWall) {
+                vec3 q = ro + rd * t;
+                if (q.y >= floor_y && q.y <= R && abs(q.z) <= R) { tWall = t; wall_axis = 0; }
+            }
+        }
+        // 三块接影面：+x 墙、+z 墙、地面（地面接收竖直方向的灯）
+        // 不用天花板：从开放角看进去时它挡光且看不见，三面"墙"里换成立面更实用
+        if (abs(rd.z) > 1e-6) {
+            float t = (R - ro.z) / rd.z;
+            if (t > 0.0 && t < tWall) {
+                vec3 q = ro + rd * t;
+                if (q.y >= floor_y && q.y <= R && abs(q.x) <= R) { tWall = t; wall_axis = 2; }
+            }
+        }
+        if (abs(rd.y) > 1e-6) {
+            float t = (floor_y - ro.y) / rd.y;
+            if (t > 0.0 && t < tWall) {
+                vec3 q = ro + rd * t;
+                if (abs(q.x) <= R && abs(q.z) <= R) { tWall = t; wall_axis = 1; }
+            }
+        }
+    }
+
+    float tVox = hit ? (tEnter + tHit) : 1e30;
+
+    if (tWall < tVox) {
+        // 地面也走 shade_wall(1)：axis=1 的映射是 (u<-x, v<-z)，正好是地面的坐标
+        FragColor = vec4(shade_wall(wall_axis, ro + rd * tWall), 1.0);
+        return;
     }
 
     if (!hit) {
@@ -285,6 +374,52 @@ void main() {
 }
 )";
 
+constexpr const char* kShadowShader = R"(#version 330 core
+out vec4 FragColor;
+
+uniform sampler3D uVoxels;
+uniform vec3  uGridRes;
+uniform vec2  uRes;
+uniform int   uAxis;   // 0 = X, 1 = Y, 2 = Z
+
+void main() {
+    // 与 CPU 投影器完全一致的采样：像素中心 -> [0,1] -> 体素索引
+    vec2 uv = gl_FragCoord.xy / uRes;
+    ivec3 n = ivec3(uGridRes);
+
+    // 视图轴 -> (u 轴, v 轴) 的映射与 Projector::project_rect 相同：
+    //   X: u<-y, v<-z ;  Y: u<-x, v<-z ;  Z: u<-x, v<-y
+    ivec2 idx;
+    if (uAxis == 0) {
+        idx = ivec2(int(floor(uv.x * uGridRes.y)), int(floor(uv.y * uGridRes.z)));
+    } else if (uAxis == 1) {
+        idx = ivec2(int(floor(uv.x * uGridRes.x)), int(floor(uv.y * uGridRes.z)));
+    } else {
+        idx = ivec2(int(floor(uv.x * uGridRes.x)), int(floor(uv.y * uGridRes.y)));
+    }
+    idx = clamp(idx, ivec2(0), ivec2(n.x - 1, n.y - 1));
+
+    // 沿该轴查找是否有占据体素挡光
+    bool shadowed = false;
+    const int MAX = 512;
+    if (uAxis == 0) {
+        for (int x = n.x - 1; x >= 0 && x < MAX; --x) {
+            if (texelFetch(uVoxels, ivec3(x, idx.x, idx.y), 0).r > 0.5) { shadowed = true; break; }
+        }
+    } else if (uAxis == 1) {
+        for (int y = n.y - 1; y >= 0 && y < MAX; --y) {
+            if (texelFetch(uVoxels, ivec3(idx.x, y, idx.y), 0).r > 0.5) { shadowed = true; break; }
+        }
+    } else {
+        for (int z = n.z - 1; z >= 0 && z < MAX; --z) {
+            if (texelFetch(uVoxels, ivec3(idx.x, idx.y, z), 0).r > 0.5) { shadowed = true; break; }
+        }
+    }
+
+    FragColor = shadowed ? vec4(1.0, 1.0, 1.0, 1.0) : vec4(0.0, 0.0, 0.0, 1.0);
+}
+)";
+
 }  // namespace
 
 VoxelRenderer::~VoxelRenderer() { destroy(); }
@@ -292,12 +427,34 @@ VoxelRenderer::~VoxelRenderer() { destroy(); }
 bool VoxelRenderer::init(std::string* error) {
     if (!triangle_.init(error)) return false;
     if (!program_.build(kVertexShader, kFragmentShader, error)) return false;
+    if (!shadow_program_.build(kVertexShader, kShadowShader, error)) return false;
     return true;
+}
+
+bool VoxelRenderer::init_shadow_pass(std::string* error) {
+    return shadow_program_.build(kVertexShader, kShadowShader, error);
+}
+
+void VoxelRenderer::render_shadow(int axis, int width, int height) {
+    if (!ready() || shadow_program_.id() == 0 || width <= 0 || height <= 0) return;
+
+    shadow_program_.use();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_3D, texture_);
+    glUniform1i(shadow_program_.uniform("uVoxels"), 0);
+    glUniform3f(shadow_program_.uniform("uGridRes"), static_cast<float>(grid_res_[0]),
+                static_cast<float>(grid_res_[1]), static_cast<float>(grid_res_[2]));
+    glUniform2f(shadow_program_.uniform("uRes"), static_cast<float>(width),
+                static_cast<float>(height));
+    glUniform1i(shadow_program_.uniform("uAxis"), axis);
+
+    triangle_.draw();
 }
 
 void VoxelRenderer::destroy() {
     triangle_.destroy();
     program_.destroy();
+    shadow_program_.destroy();
     if (texture_ != 0) {
         glDeleteTextures(1, &texture_);
         texture_ = 0;
@@ -396,7 +553,8 @@ bool VoxelRenderer::set_grid(const VoxelGrid& grid, std::string* error) {
     return true;
 }
 
-void VoxelRenderer::render(const CameraParams& camera, int width, int height, int shade_mode) {
+void VoxelRenderer::render(const CameraParams& camera, int width, int height, int shade_mode,
+                           bool show_room, float room_half) {
     if (!ready() || width <= 0 || height <= 0) return;
 
     program_.use();
@@ -415,6 +573,8 @@ void VoxelRenderer::render(const CameraParams& camera, int width, int height, in
 
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(program_.uniform("uShadeMode"), shade_mode);
+    glUniform1i(program_.uniform("uShowRoom"), show_room ? 1 : 0);
+    glUniform1f(program_.uniform("uRoomHalf"), room_half);
 
     glUniform3f(program_.uniform("uGridRes"), static_cast<float>(grid_res_[0]),
                 static_cast<float>(grid_res_[1]), static_cast<float>(grid_res_[2]));

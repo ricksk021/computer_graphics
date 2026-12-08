@@ -28,14 +28,25 @@ public:
     // 上传体素网格（只支持单通道）。重复调用会重建纹理。
     bool set_grid(const VoxelGrid& grid, std::string* error);
 
-    // 着色模式：0 = 法线光照；1 = 纯色（几何对拍用）；2 = 法线可视化；3 = 梯度模长可视化
-    void render(const CameraParams& camera, int width, int height, int shade_mode = 0);
+    // 着色模式：0 = 法线光照；1 = 纯色（几何对拍用）；2 = 法线可视化；3 = 表面点可视化
+    // show_room = true 时额外渲染三面墙与地面（墙上有对应轴向光的影子）
+    void render(const CameraParams& camera, int width, int height, int shade_mode = 0,
+                bool show_room = false, float room_half = 2.4f);
+
+    // 正交影子图：渲染"视图 axis 上的影子"到当前帧缓冲（不经过相机）。
+    // 像素 (i,j) 与 CPU 投影器的采样规则严格一致：像素中心映射回体素索引后沿轴查找。
+    // 这是 S2.4 交叉验证的核心——GPU 结果必须与 CPU 求解器的三视图逐像素相同。
+    bool init_shadow_pass(std::string* error);
+    void render_shadow(int axis, int width, int height);
 
     bool ready() const { return program_.id() != 0 && texture_ != 0; }
 
 private:
     FullscreenTriangle triangle_;
     ShaderProgram program_;
+
+    // 正交影子图用的独立着色器（不含相机，纯粹按像素索引查占据场）
+    ShaderProgram shadow_program_;
 
     // 精确占据场：DDA 用它做命中判定（texelFetch 不受过滤影响）
     unsigned int texture_ = 0;

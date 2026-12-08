@@ -13,6 +13,7 @@
 #include "render/dda_reference.h"
 #include "render/gl_app.h"
 #include "render/voxel_renderer.h"
+#include "solver/projector.h"
 
 #include <cmath>
 #include <cstdio>
@@ -40,6 +41,9 @@ void print_usage() {
     std::printf("  --screenshot <文件>  从离屏缓冲读回像素存 PNG\n");
     std::printf("  --direct             跳过离屏 FBO，直接画窗口\n");
     std::printf("  --verify             DDA 自动对拍（8 个方位角），结果打印后退出\n");
+    std::printf("  --verify-shadow      影子图对拍：GPU 影子 vs CPU 投影器三视图\n");
+    std::printf("  --room               渲染三面墙与地面（默认关闭，只画雕塑）\n");
+    std::printf("  --shadow-size <像素> 影子图对拍用的图像边长（默认 128）\n");
     std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048）\n");
     std::printf("  -h, --help / -v, --version\n");
     std::printf("\n按 ESC 或关闭窗口退出。\n");
@@ -156,15 +160,18 @@ shadow::CameraParams make_camera(float azimuth_deg, float elevation_deg, float d
     return camera;
 }
 
-// 从离屏缓冲读回像素，并翻转为自上而下的行序
-bool read_pixels(int width, int height, unsigned int fbo, std::vector<uint8_t>& rgb_out) {
+// 从离屏缓冲读回像素。
+// flip_rows = true 时翻转成自上而下的行序（写 PNG 用）；
+// 与 CPU 图像逐像素比对时必须传 false：CPU 图像的行 v 与 GL 的行 v 是一一对应的。
+bool read_pixels(int width, int height, unsigned int fbo, std::vector<uint8_t>& rgb_out,
+                 bool flip_rows = true) {
     std::vector<unsigned char> rgba(static_cast<size_t>(width) * height * 4);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
 
     rgb_out.assign(static_cast<size_t>(width) * height * 3, 0);
     for (int y = 0; y < height; ++y) {
-        const int src_row = height - 1 - y;
+        const int src_row = flip_rows ? (height - 1 - y) : y;
         for (int x = 0; x < width; ++x) {
             const size_t si = (static_cast<size_t>(src_row) * width + x) * 4;
             const size_t di = (static_cast<size_t>(y) * width + x) * 3;
@@ -205,6 +212,10 @@ int main(int argc, char** argv) {
     float distance = 3.2f;
     float fov = 45.0f;
     int verify_samples = 2048;
+    int shadow_size = 128;
+    bool verify_shadow = false;
+    bool show_room = false;
+    float room_half = 2.4f;
     int shade_mode = 0;  // 0 = 光照，1 = 纯色，2 = 法线，3 = 梯度模长
 
     for (int i = 1; i < argc; ++i) {
@@ -223,6 +234,14 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify") {
             verify_mode = true;
+            continue;
+        }
+        if (arg == "--verify-shadow") {
+            verify_shadow = true;
+            continue;
+        }
+        if (arg == "--room") {
+            show_room = true;
             continue;
         }
         if (arg == "--vox" || arg == "--screenshot" || arg == "--builtin") {
@@ -258,7 +277,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (arg == "--width" || arg == "--height" || arg == "--frames" ||
-            arg == "--verify-samples" || arg == "--debug-shade") {
+            arg == "--verify-samples" || arg == "--debug-shade" || arg == "--shadow-size") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
                 return 2;
@@ -272,6 +291,7 @@ int main(int argc, char** argv) {
             else if (arg == "--height") height = value;
             else if (arg == "--frames") frames = value;
             else if (arg == "--debug-shade") shade_mode = value;
+            else if (arg == "--shadow-size") shadow_size = value;
             else verify_samples = value;
             continue;
         }
@@ -358,6 +378,88 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "离屏帧缓冲初始化失败: %s\n", error.c_str());
         app.shutdown();
         return 1;
+    }
+
+    // ---- 影子图对拍：GPU 影子 vs CPU 投影器 ----
+    // 这是 S2.4 的核心验证：两套投影实现（求解器的足迹表 / 渲染器的轴向查找）
+    // 必须对同一体素网格给出逐像素完全相同的影子。
+    if (verify_shadow) {
+        const int size = shadow_size;
+        std::printf("\n===== 影子图对拍（GPU 正交影子 vs CPU 投影器）=====\n");
+        std::printf("图像 %dx%d，网格 %dx%dx%d\n\n", size, size, grid.nx(), grid.ny(), grid.nz());
+
+        const std::vector<shadow::ViewSpec> views = {{shadow::Axis::X, size, size},
+                                                     {shadow::Axis::Y, size, size},
+                                                     {shadow::Axis::Z, size, size}};
+        shadow::Projector projector;
+        std::string perr;
+        if (!projector.build(grid.nx(), grid.ny(), grid.nz(), views, &perr)) {
+            std::fprintf(stderr, "投影表构建失败: %s\n", perr.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        shadow::Framebuffer fbo;
+        if (!fbo.init(size, size, &error)) {
+            std::fprintf(stderr, "对拍帧缓冲创建失败: %s\n", error.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        int total_mismatch = 0;
+        for (int axis = 0; axis < 3; ++axis) {
+            // CPU 侧：用真实的 Projector 足迹表生成影子图
+            shadow::Image cpu_image(size, size, 1, 0);
+            for (int z = 0; z < grid.nz(); ++z) {
+                for (int y = 0; y < grid.ny(); ++y) {
+                    for (int x = 0; x < grid.nx(); ++x) {
+                        if (grid.get(x, y, z) == 0) continue;
+                        const size_t v = projector.voxel_index(x, y, z);
+                        for (size_t i = projector.begin(axis, v); i < projector.end(axis, v); ++i) {
+                            cpu_image.bytes()[projector.pixels()[i]] = 255;
+                        }
+                    }
+                }
+            }
+
+            // GPU 侧：正交影子图
+            fbo.bind();
+            glViewport(0, 0, size, size);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            renderer.render_shadow(axis, size, size);
+
+            std::vector<uint8_t> rgb;
+            read_pixels(size, size, fbo.id(), rgb, /*flip_rows=*/false);
+
+            int mismatch = 0;
+            int cpu_on = 0;
+            int gpu_on = 0;
+            for (int i = 0; i < size * size; ++i) {
+                const bool c = cpu_image.bytes()[i] != 0;
+                const bool g = rgb[static_cast<size_t>(i) * 3] > 128;
+                if (c) ++cpu_on;
+                if (g) ++gpu_on;
+                if (c != g) ++mismatch;
+            }
+
+            const char* names[3] = {"X 视图", "Y 视图", "Z 视图"};
+            std::printf("  %s: CPU 影子 %6d 像素 / GPU 影子 %6d 像素 / 不一致 %d  %s\n",
+                        names[axis], cpu_on, gpu_on, mismatch, mismatch == 0 ? "通过" : "失败");
+            total_mismatch += mismatch;
+        }
+
+        std::printf("\n合计不一致 %d 像素\n", total_mismatch);
+        const bool passed = total_mismatch == 0;
+        std::printf("%s\n", passed ? "影子图对拍通过（两套投影实现完全一致）"
+                                   : "影子图对拍未通过");
+
+        fbo.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
     }
 
     // ---- 验证模式：多方位角对拍，验完即退出 ----
@@ -467,7 +569,7 @@ int main(int argc, char** argv) {
         glViewport(0, 0, current_width, current_height);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-        renderer.render(camera, current_width, current_height, shade_mode);
+        renderer.render(camera, current_width, current_height, shade_mode, show_room, room_half);
 
         if (!direct_mode) {
             std::vector<uint8_t> rgb;
