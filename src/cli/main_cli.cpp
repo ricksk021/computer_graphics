@@ -56,7 +56,9 @@ void print_usage() {
     std::printf("  --csv <文件>      输出收敛曲线 CSV（可选）\n");
     std::printf("  --preview <文件>  输出对比图 PNG：每行 [目标 | 实际影子]（可选）\n");
     std::printf("  --dump-shadows <目录>  每个视图的实际影子单独存为 shadow_k.png（可选）\n");
-    std::printf("  --repeat <整数>   跑 N 个种子取总能量最低者（默认 1）\n\n");
+    std::printf("  --repeat <整数>   跑 N 个种子取总能量最低者（默认 1）\n");
+    std::printf("  --auto            同时尝试「单层」与「多分辨率」两种策略，取更优者\n");
+    std::printf("  --init <模式>     最粗层初始状态：empty（默认）或 intersect（交叠初始化）\n\n");
     std::printf("gen-solid 选项:\n");
     std::printf("  --shape <名>      形体：sphere / torus / cross（默认 sphere）\n");
     std::printf("  --res <整数>      真值体素网格边长（默认 64）\n");
@@ -237,6 +239,8 @@ int cmd_solve(int argc, char** argv) {
     unsigned long min_component = 0;
     int post = 0;
     int repeat = 1;
+    bool auto_strategy = false;
+    bool init_intersection = false;
     std::string shadows_dir;
     unsigned long seed = 0;
 
@@ -327,6 +331,20 @@ int cmd_solve(int argc, char** argv) {
             }
         } else if (arg == "--dump-shadows") {
             if (!take_value(argc, argv, i, "--dump-shadows", shadows_dir)) return 2;
+        } else if (arg == "--auto") {
+            auto_strategy = true;
+        } else if (arg == "--init") {
+            std::string mode;
+            if (!take_value(argc, argv, i, "--init", mode)) return 2;
+            if (mode == "empty") {
+                init_intersection = false;
+            } else if (mode == "intersect") {
+                init_intersection = true;
+            } else {
+                std::fprintf(stderr, "错误: --init 只接受 empty 或 intersect，收到 %s\n",
+                             mode.c_str());
+                return 2;
+            }
         } else if (arg == "--seed") {
             if (!take_value(argc, argv, i, "--seed", value)) return 2;
             if (!parse_ulong(value, seed)) {
@@ -390,6 +408,7 @@ int cmd_solve(int argc, char** argv) {
     mopt.prune_max_components = prune;
     mopt.prune_min_size = static_cast<size_t>(min_component);
     mopt.post_sweeps = post;
+    mopt.init_intersection = init_intersection;
 
     std::printf("求解: %s\n", target_path.c_str());
     std::printf("  网格 %d³，视图 %zu，目标图 %dx%d\n", res, targets.count(), targets.width(),
@@ -409,35 +428,62 @@ int cmd_solve(int argc, char** argv) {
     }
 
     shadow::MultiresOutcome outcome;
-    if (repeat <= 1) {
-        outcome = shadow::solve_multires(axes, targets, mopt);
-    } else {
-        // 多个种子各跑一遍，取总能量最低的。正则化之后地形更崎岖，
-        // 不同种子的结果差异明显（实测视觉质量也不同），多试几次比调权重更有效。
+    {
+        // 策略列表：--auto 时同时尝试"单层"与"多分辨率"，取总能量更低者。
+        // 实测两者互有胜负——自洽目标上单层常常找到精确解（cross 0.00% vs 2.16%），
+        // 不自洽目标上多分辨率更好（demo 4.94% vs 5.37%），没有全局更优的一方。
+        std::vector<std::pair<std::string, shadow::MultiresOptions>> strategies;
+        if (auto_strategy) {
+            shadow::MultiresOptions single = mopt;
+            single.start_res = res;  // 单层：直接在最终分辨率上贪心
+            strategies.emplace_back("单层", single);
+
+            shadow::MultiresOptions multi = mopt;
+            if (multi.start_res >= multi.final_res) multi.start_res = 8;
+            strategies.emplace_back("多分辨率", multi);
+        } else {
+            strategies.emplace_back("默认", mopt);
+        }
+
         int64_t best_energy = 0;
-        int best_run = -1;
-        for (int r = 0; r < repeat; ++r) {
-            shadow::MultiresOptions trial_options = mopt;
-            trial_options.seed = mopt.seed + static_cast<uint32_t>(r) * 100003u;
-            shadow::MultiresOutcome trial = shadow::solve_multires(axes, targets, trial_options);
-            if (!trial.ok) {
-                std::fprintf(stderr, "  第 %d 次运行失败: %s\n", r + 1, trial.error.c_str());
-                continue;
-            }
-            const int64_t energy = trial.levels.back().energy_after;
-            std::printf("  第 %d/%d 次（seed %u）：总能量 %lld\n", r + 1, repeat, trial_options.seed,
-                        (long long)energy);
-            if (best_run < 0 || energy < best_energy) {
-                best_run = r;
-                best_energy = energy;
-                outcome = std::move(trial);
+        bool have_best = false;
+        std::string best_label;
+
+        for (const auto& entry : strategies) {
+            for (int r = 0; r < repeat; ++r) {
+                shadow::MultiresOptions trial_options = entry.second;
+                trial_options.seed =
+                    entry.second.seed + static_cast<uint32_t>(r) * 100003u;
+
+                shadow::MultiresOutcome trial =
+                    shadow::solve_multires(axes, targets, trial_options);
+                if (!trial.ok) {
+                    std::fprintf(stderr, "  [%s 第 %d 次] 失败: %s\n", entry.first.c_str(), r + 1,
+                                 trial.error.c_str());
+                    continue;
+                }
+                const int64_t energy = trial.levels.back().energy_after;
+                if (strategies.size() > 1 || repeat > 1) {
+                    std::printf("  [%s 第 %d/%d 次 seed=%u] 总能量 %lld\n", entry.first.c_str(),
+                                r + 1, repeat, trial_options.seed, (long long)energy);
+                }
+                if (!have_best || energy < best_energy) {
+                    have_best = true;
+                    best_energy = energy;
+                    best_label = entry.first;
+                    outcome = std::move(trial);
+                }
             }
         }
-        if (best_run < 0) {
-            std::fprintf(stderr, "错误: 全部 %d 次运行都失败了\n", repeat);
+
+        if (!have_best) {
+            std::fprintf(stderr, "错误: 所有运行都失败了\n");
             return 1;
         }
-        std::printf("  采用第 %d 次的结果（总能量 %lld）\n", best_run + 1, (long long)best_energy);
+        if (strategies.size() > 1 || repeat > 1) {
+            std::printf("  采用「%s」的结果（总能量 %lld）\n", best_label.c_str(),
+                        (long long)best_energy);
+        }
     }
 
     if (!outcome.ok) {

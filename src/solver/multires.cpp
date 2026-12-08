@@ -102,7 +102,11 @@ MultiresOutcome solve_multires(const std::vector<Axis>& axes, const TargetSet& t
         solver.set_degree_weight(options.degree_weight, options.degree_threshold);
 
         if (level == 0) {
-            solver.reset(0);
+            if (options.init_intersection) {
+                solver.initialize_intersection();
+            } else {
+                solver.reset(0);
+            }
         } else {
             bool upsample_ok = false;
             std::vector<uint8_t> fine =

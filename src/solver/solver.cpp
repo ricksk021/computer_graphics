@@ -70,6 +70,25 @@ bool Solver::setup(int nx, int ny, int nz, const std::vector<Axis>& axes, const 
     return true;
 }
 
+void Solver::initialize_intersection() {
+    if (!valid_) return;
+
+    for (size_t v = 0; v < occ_.size(); ++v) {
+        bool allowed = true;
+        for (size_t k = 0; k < views_.size() && allowed; ++k) {
+            const uint32_t* px = projector_.pixels();
+            for (size_t i = projector_.begin(k, v); i < projector_.end(k, v); ++i) {
+                if (!targets_[k][px[i]]) {
+                    allowed = false;
+                    break;
+                }
+            }
+        }
+        occ_[v] = allowed ? 1 : 0;
+    }
+    recompute_energy();
+}
+
 void Solver::reset(uint8_t fill) {
     if (!valid_) return;
     // 只有这一条路径：先设占据状态，再完整重算。

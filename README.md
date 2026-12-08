@@ -80,17 +80,38 @@ bash tools/verify_env.sh
 # 生成目标图（.tgt + 预览 PNG）
 bash tools/run.sh solver gen-targets --preset demo --size 128 --seed 7
 
-# 求解：三张目标图 -> 体素模型
-bash tools/run.sh solver --target a.tgt b.tgt c.tgt --res 64 --out out.vox
+# 由已知三维形体投影出「自洽」目标图（保证存在精确解），同时输出真值 .vox
+bash tools/run.sh solver gen-solid --shape torus --res 64 --size 128 --out assets/targets
+
+# 求解：目标图 -> 体素模型
+#   --auto     同时尝试「单层」与「多分辨率」两种策略，取更优者
+#   --repeat N 多跑几个种子取最优（缓解局部最优的随机性）
+bash tools/run.sh solver solve --target assets/targets/torus.tgt \
+     --res 64 --auto --repeat 3 \
+     --out out.vox --preview preview.png --dump-shadows views/
 
 # 查看：加载体素模型并实时渲染
 bash tools/run.sh studio out.vox
 ```
 
-目标图预设：`demo`（圆/方/环）、`glyph`（A/B/C）、`mixed`（圆/字母/方）、`noise`（随机，用于压力测试）。
+目标图预设：`demo`（圆/方/环，**互不相容**）、`glyph`（A/B/C）、`mixed`、`noise`（压力测试）。
 `.tgt` 与预览图中**白色 = 期望出现影子的区域**。
 
-也可以直接运行 `build/` 下的可执行文件，但需自行 `source tools/env.sh`。
+> **关于自洽与不自洽目标**：`gen-solid` 生成的目标由某个三维形体投影而来，按定义存在精确解，
+> 求解误差可以接近 0；`demo` 这类三张互不相容的目标本身就有残差（实测约 5~7%），
+> 那是问题下界而非算法缺陷。演示时优先用自洽目标。
+
+也可以通过 `tools/run.sh` 之外的直接调用运行，但需自行 `source tools/env.sh`。
+
+## 验收
+
+Phase 1（算法闭环）的验收脚本：
+
+```bash
+bash experiments/acceptance.sh
+```
+
+自动检查自洽目标 < 2%、不自洽目标 < 8%、同 seed 可复现，并打印判定表与退出码。
 
 ## 致谢
 

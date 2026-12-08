@@ -52,6 +52,9 @@ struct MultiresOptions {
 
     // 剪枝后再跑多少遍 sweep，把刚被削掉的影子补回来
     int post_sweeps = 0;
+
+    // 最粗一层的初始状态：false = 全空，true = 交叠初始化（见 Solver::initialize_intersection）
+    bool init_intersection = false;
 };
 
 struct MultiresLevel {
