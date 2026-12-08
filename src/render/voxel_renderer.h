@@ -56,8 +56,9 @@ public:
     // binary = true 输出纯黑白（对拍用），false 按墙面配色（显示用）。
     // direction 非空时按该光方向做三维遍历（灯被偏转时用）；为空则走轴向查表，
     // 后者与 CPU 投影器逐像素等价，是 S2.4 的对拍基准。
+    // origin_x/origin_y：视口在帧缓冲中的偏移（画中画把它渲染到横向图集的某一格时用）。
     void render_shadow(int axis, int width, int height, bool binary = true,
-                       const float* direction = nullptr);
+                       const float* direction = nullptr, int origin_x = 0, int origin_y = 0);
 
     bool ready() const { return program_.id() != 0 && texture_ != 0; }
 

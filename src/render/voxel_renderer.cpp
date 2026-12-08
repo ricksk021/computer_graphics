@@ -483,6 +483,7 @@ uniform int   uAxis;   // 0 = X, 1 = Y, 2 = Z
 uniform int   uBinary; // 1 = 纯黑白（对拍用），0 = 按墙面配色（显示用）
 uniform int   uUseDir; // 1 = 按 uShadowDir 方向遍历（灯被偏转时用）；0 = 轴向查表
 uniform vec3  uShadowDir;
+uniform vec2  uViewportOrigin; // 视口左下角在帧缓冲中的位置（画中画用）
 
 // 从墙面点沿给定方向遍历，判断是否被挡。
 // 轴向时（uUseDir = 0）不走这里，以保证与 CPU 投影器的逐像素一致性。
@@ -529,7 +530,8 @@ bool march_occluded(vec3 ro, vec3 rd, ivec3 n) {
 
 void main() {
     // 与 CPU 投影器完全一致的采样：像素中心 -> [0,1] -> 体素索引
-    vec2 uv = gl_FragCoord.xy / uRes;
+    // 注意要减去视口原点：gl_FragCoord 是相对帧缓冲的，画中画渲染在偏右的视口里
+    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uRes;
     ivec3 n = ivec3(uGridRes);
 
     // 视图轴 -> (u 轴, v 轴) 的映射与 Projector::project_rect 相同：
@@ -622,7 +624,7 @@ void VoxelRenderer::set_light_power(float x, float y, float z) {
 }
 
 void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary,
-                                  const float* direction) {
+                                  const float* direction, int origin_x, int origin_y) {
     if (!ready() || shadow_program_.id() == 0 || width <= 0 || height <= 0) return;
 
     shadow_program_.use();
@@ -633,6 +635,8 @@ void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary,
                 static_cast<float>(grid_res_[1]), static_cast<float>(grid_res_[2]));
     glUniform2f(shadow_program_.uniform("uRes"), static_cast<float>(width),
                 static_cast<float>(height));
+    glUniform2f(shadow_program_.uniform("uViewportOrigin"), static_cast<float>(origin_x),
+                static_cast<float>(origin_y));
     glUniform1i(shadow_program_.uniform("uAxis"), axis);
     glUniform1i(shadow_program_.uniform("uBinary"), binary ? 1 : 0);
     glUniform1i(shadow_program_.uniform("uUseDir"), direction != nullptr ? 1 : 0);

@@ -5,13 +5,18 @@
 // 与 CPU 稠密采样参考实现逐像素比较，并检查轮廓内部有无空洞。
 #include <GL/glew.h>
 
+#include "app/ui_panel.h"
 #include "core/image.h"
 #include "core/io.h"
 #include "core/png.h"
 #include "core/version.h"
 #include "core/voxel.h"
+#include "imgui.h"
+#include "imgui_impl_glfw.h"
+#include "imgui_impl_opengl3.h"
 #include "render/dda_reference.h"
 #include "render/gl_app.h"
+#include "render/pip.h"
 #include "render/post_process.h"
 #include "render/voxel_renderer.h"
 #include "solver/projector.h"
@@ -257,32 +262,32 @@ bool write_png(const std::string& path, int width, int height, const std::vector
 //   4 = 视角③ 自由环绕（只看雕塑，没有房间）
 // 鼠标：左键拖动 = 转相机，右键拖动 = 移动当前灯，滚轮 = 缩放
 // 键盘：1/2/3 切正视图，4 自由环绕，0 或 ESC 回舞台；R 复位；Tab 切换当前灯
+// 参数面板（ImGui）与鼠标键盘改的是同一份 UiState，不会出现两套状态打架。
 struct Interaction {
-    float azimuth = 225.0f;
-    float elevation = 16.0f;
-    float distance = 5.6f;
-    int view_mode = 0;
+    shadow::UiState ui;
     int active_light = 0;
     bool drag_camera = false;
     bool drag_light = false;
     double last_x = 0.0;
     double last_y = 0.0;
     shadow::VoxelRenderer* renderer = nullptr;
-    float light_tilt[3][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
 };
 
 float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 void reset_interaction(Interaction& st) {
-    st.azimuth = 225.0f;
-    st.elevation = 16.0f;
-    st.distance = 5.6f;
-    st.view_mode = 0;
+    st.ui.azimuth = 225.0f;
+    st.ui.elevation = 16.0f;
+    st.ui.distance = 5.6f;
+    st.ui.fov = 45.0f;
+    st.ui.view_mode = 0;
     for (int k = 0; k < 3; ++k) {
-        st.light_tilt[k][0] = 0.0f;
-        st.light_tilt[k][1] = 0.0f;
+        st.ui.light_tilt[k][0] = 0.0f;
+        st.ui.light_tilt[k][1] = 0.0f;
+        st.ui.light_power[k] = 1.0f;
         if (st.renderer) st.renderer->set_light_tilt(k, 0.0f, 0.0f);
     }
+    if (st.renderer) st.renderer->set_light_power(1.0f, 1.0f, 1.0f);
 }
 
 void on_mouse_button(GLFWwindow* window, int button, int action, int /*mods*/) {
@@ -303,19 +308,19 @@ void on_cursor_pos(GLFWwindow* window, double x, double y) {
     st->last_y = y;
 
     if (st->drag_camera) {
-        st->azimuth -= static_cast<float>(dx) * 0.35f;
-        st->elevation = clampf(st->elevation + static_cast<float>(dy) * 0.35f, -80.0f, 80.0f);
+        st->ui.azimuth -= static_cast<float>(dx) * 0.35f;
+        st->ui.elevation = clampf(st->ui.elevation + static_cast<float>(dy) * 0.35f, -80.0f, 80.0f);
         // 方位角归一到 [0,360)，避免长时间拖动后数值过大
-        while (st->azimuth < 0.0f) st->azimuth += 360.0f;
-        while (st->azimuth >= 360.0f) st->azimuth -= 360.0f;
+        while (st->ui.azimuth < 0.0f) st->ui.azimuth += 360.0f;
+        while (st->ui.azimuth >= 360.0f) st->ui.azimuth -= 360.0f;
     } else if (st->drag_light) {
         const int k = st->active_light;
-        st->light_tilt[k][0] = clampf(st->light_tilt[k][0] + static_cast<float>(dx) * 0.004f,
+        st->ui.light_tilt[k][0] = clampf(st->ui.light_tilt[k][0] + static_cast<float>(dx) * 0.004f,
                                       -0.55f, 0.55f);
-        st->light_tilt[k][1] = clampf(st->light_tilt[k][1] + static_cast<float>(dy) * 0.004f,
+        st->ui.light_tilt[k][1] = clampf(st->ui.light_tilt[k][1] + static_cast<float>(dy) * 0.004f,
                                       -0.55f, 0.55f);
         if (st->renderer) {
-            st->renderer->set_light_tilt(k, st->light_tilt[k][0], st->light_tilt[k][1]);
+            st->renderer->set_light_tilt(k, st->ui.light_tilt[k][0], st->ui.light_tilt[k][1]);
         }
     }
 }
@@ -323,7 +328,7 @@ void on_cursor_pos(GLFWwindow* window, double x, double y) {
 void on_scroll(GLFWwindow* window, double /*dx*/, double dy) {
     auto* st = static_cast<Interaction*>(glfwGetWindowUserPointer(window));
     if (st == nullptr) return;
-    st->distance = clampf(st->distance * std::exp(static_cast<float>(-dy) * 0.10f), 1.6f, 14.0f);
+    st->ui.distance = clampf(st->ui.distance * std::exp(static_cast<float>(-dy) * 0.10f), 1.6f, 14.0f);
 }
 
 void on_key(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
@@ -333,29 +338,29 @@ void on_key(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mod
 
     switch (key) {
         case GLFW_KEY_1:
-            st->view_mode = 1;
+            st->ui.view_mode = 1;
             std::printf("视角② 正视图：X 面（接收 X 方向光的影子）\n");
             break;
         case GLFW_KEY_2:
-            st->view_mode = 2;
+            st->ui.view_mode = 2;
             std::printf("视角② 正视图：Y 面（地面，接收竖直方向光的影子）\n");
             break;
         case GLFW_KEY_3:
-            st->view_mode = 3;
+            st->ui.view_mode = 3;
             std::printf("视角② 正视图：Z 面（接收 Z 方向光的影子）\n");
             break;
         case GLFW_KEY_4:
-            st->view_mode = 4;
+            st->ui.view_mode = 4;
             std::printf("视角③ 自由环绕\n");
             break;
         case GLFW_KEY_0:
-            st->view_mode = 0;
+            st->ui.view_mode = 0;
             std::printf("视角① 舞台全景\n");
             break;
         case GLFW_KEY_ESCAPE:
             // 非默认视角时先回默认，已经在默认再按才退出
-            if (st->view_mode != 0) {
-                st->view_mode = 0;
+            if (st->ui.view_mode != 0) {
+                st->ui.view_mode = 0;
                 std::printf("视角① 舞台全景\n");
             } else {
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
@@ -386,6 +391,9 @@ int main(int argc, char** argv) {
     float azimuth = 35.0f;
     float elevation = 22.0f;
     float distance = 3.2f;
+    bool distance_given = false;
+    bool azimuth_given = false;
+    bool elevation_given = false;
     float fov = 45.0f;
     int verify_samples = 2048;
     int shadow_size = 128;
@@ -395,8 +403,11 @@ int main(int argc, char** argv) {
     bool verify_soft = false;
     bool verify_tonemap = false;
     bool verify_demo = false;
+    bool verify_pip = false;
+    bool verify_ui = false;
     bool demo_mode = false;
     double demo_seconds = 8.0;
+    bool no_ui = false;
     std::string record_dir;
     int record_fps = 30;
     std::string target_path;
@@ -458,6 +469,14 @@ int main(int argc, char** argv) {
             verify_demo = true;
             continue;
         }
+        if (arg == "--verify-pip") {
+            verify_pip = true;
+            continue;
+        }
+        if (arg == "--verify-ui") {
+            verify_ui = true;
+            continue;
+        }
         if (arg == "--demo") {
             demo_mode = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -477,6 +496,10 @@ int main(int argc, char** argv) {
                 return 2;
             }
             record_dir = argv[++i];
+            continue;
+        }
+        if (arg == "--no-ui") {
+            no_ui = true;
             continue;
         }
         if (arg == "--record-fps") {
@@ -611,10 +634,18 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "错误: %s 取值非法\n", arg.c_str());
                 return 2;
             }
-            if (arg == "--azimuth") azimuth = value;
-            else if (arg == "--elevation") elevation = value;
-            else if (arg == "--distance") distance = value;
-            else fov = value;
+            if (arg == "--azimuth") {
+                azimuth = value;
+                azimuth_given = true;
+            } else if (arg == "--elevation") {
+                elevation = value;
+                elevation_given = true;
+            } else if (arg == "--distance") {
+                distance = value;
+                distance_given = true;
+            } else {
+                fov = value;
+            }
             continue;
         }
         if (arg == "--width" || arg == "--height" || arg == "--frames" ||
@@ -643,6 +674,12 @@ int main(int argc, char** argv) {
     if (width <= 0 || height <= 0) {
         std::fprintf(stderr, "错误: 窗口尺寸必须为正\n");
         return 2;
+    }
+    // 带房间时默认把相机拉到开放角外侧，否则默认的 3.2 / 35° 会站在墙背后或墙里面
+    if (show_room && !demo_mode) {
+        if (!distance_given) distance = 5.6f;
+        if (!azimuth_given) azimuth = 225.0f;
+        if (!elevation_given) elevation = 16.0f;
     }
     if (distance <= 0.1f || fov <= 1.0f || fov >= 179.0f) {
         std::fprintf(stderr, "错误: --distance / --fov 取值不合理\n");
@@ -794,6 +831,221 @@ int main(int argc, char** argv) {
 
         fbo.destroy();
         marker_renderer.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 参数连通性自检 ----
+    // UI 代码最常见的问题是"滑块连着一个没人读的变量"。这里逐个参数改动后重渲染，
+    // 确认画面真的变了——也就验证了"改动在同一帧内生效"这条路径是通的。
+    if (verify_ui) {
+        const int vw = 320;
+        const int vh = 240;
+        std::printf("\n===== 参数连通性自检 =====\n");
+        std::printf("逐个参数改动后重渲染，统计与基准画面的差异像素\n\n");
+
+        shadow::Framebuffer ldr;
+        if (!ldr.init(vw, vh, &error)) {
+            std::fprintf(stderr, "帧缓冲创建失败: %s\n", error.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+        shadow::PostProcess post;
+        if (!post.init(vw, vh, &error)) {
+            std::fprintf(stderr, "后处理初始化失败: %s\n", error.c_str());
+            ldr.destroy();
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        const shadow::CameraParams camera =
+            make_camera(225.0f, 16.0f, 5.6f, 45.0f, static_cast<float>(vw) / vh);
+
+        // 把一个 UiState 完整应用到渲染器并画一帧（与主循环里的顺序一致）
+        auto render_state = [&](const shadow::UiState& ui, std::vector<uint8_t>& out) {
+            for (int k = 0; k < 3; ++k) {
+                renderer.set_light_tilt(k, ui.light_tilt[k][0], ui.light_tilt[k][1]);
+            }
+            renderer.set_light_power(ui.light_power[0], ui.light_power[1], ui.light_power[2]);
+            renderer.set_soft(ui.light_radius, ui.soft_samples);
+            renderer.set_ao(ui.ao_radius, ui.ao_samples);
+
+            post.bind_scene();
+            glViewport(0, 0, vw, vh);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            renderer.render(camera, vw, vh, 0, ui.view_mode == 0, room_half);
+
+            ldr.bind();
+            glViewport(0, 0, vw, vh);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            shadow::PostProcess::Settings s;
+            s.exposure = ui.exposure;
+            s.bloom_strength = ui.bloom;
+            s.vignette = ui.vignette;
+            s.tonemap = ui.tonemap;
+            post.apply(vw, vh, s);
+            read_pixels(vw, vh, ldr.id(), out);
+        };
+
+        auto diff_pixels = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+            int diff = 0;
+            for (int p = 0; p < vw * vh; ++p) {
+                if (std::abs(static_cast<int>(a[p * 3]) - static_cast<int>(b[p * 3])) > 4) ++diff;
+            }
+            return diff;
+        };
+
+        shadow::UiState base_ui;
+        base_ui.show_pip = false;
+        std::vector<uint8_t> base_rgb;
+        render_state(base_ui, base_rgb);
+
+        struct Case {
+            const char* name;
+            shadow::UiState ui;
+        };
+        std::vector<Case> cases;
+        {
+            shadow::UiState u = base_ui;
+            u.exposure = 0.45f;
+            cases.push_back({"曝光", u});
+        }
+        {
+            shadow::UiState u = base_ui;
+            u.bloom = 1.6f;
+            cases.push_back({"泛光", u});
+        }
+        {
+            shadow::UiState u = base_ui;
+            u.vignette = 0.95f;
+            cases.push_back({"渐晕", u});
+        }
+        {
+            shadow::UiState u = base_ui;
+            u.soft_samples = 16;
+            u.light_radius = 0.35f;
+            cases.push_back({"软阴影", u});
+        }
+        {
+            shadow::UiState u = base_ui;
+            u.ao_samples = 10;
+            u.ao_radius = 0.4f;
+            cases.push_back({"AO", u});
+        }
+        {
+            shadow::UiState u = base_ui;
+            u.light_tilt[0][0] = 0.35f;
+            cases.push_back({"灯光偏转", u});
+        }
+        {
+            shadow::UiState u = base_ui;
+            u.light_power[0] = 0.0f;
+            cases.push_back({"灯光亮度", u});
+        }
+        {
+            shadow::UiState u = base_ui;
+            u.view_mode = 4;  // 去掉房间
+            cases.push_back({"视角切换", u});
+        }
+
+        int dead = 0;
+        for (const auto& c : cases) {
+            std::vector<uint8_t> rgb;
+            render_state(c.ui, rgb);
+            const int diff = diff_pixels(base_rgb, rgb);
+            const bool alive = diff > 0;
+            if (!alive) ++dead;
+            std::printf("  %-10s 改动后差异 %6d 像素  %s\n", c.name, diff,
+                        alive ? "生效 ✓" : "无变化 ✗");
+        }
+
+        std::printf("\n%d 个参数中，%d 个无效\n", static_cast<int>(cases.size()), dead);
+        const bool passed = (dead == 0);
+        std::printf("%s\n", passed ? "参数连通性通过" : "参数连通性未通过");
+
+        post.destroy();
+        ldr.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 画中画一致性自检 ----
+    // 要求：三个小窗的内容必须与"切到视角②"看到的完全一致。
+    // 做法：把小窗图集里第 k 格读回来，与单独按视角② 渲染的 S×S 逐像素比较。
+    if (verify_pip) {
+        const int S = 128;
+        std::printf("\n===== 画中画一致性自检 =====\n");
+        std::printf("小窗尺寸 %dx%d，逐像素比较图集与单独正视图渲染\n\n", S, S);
+
+        shadow::PictureInPicture pip;
+        if (!pip.init(S, &error)) {
+            std::fprintf(stderr, "画中画初始化失败: %s\n", error.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        shadow::Framebuffer standalone;
+        if (!standalone.init(S, S, &error)) {
+            std::fprintf(stderr, "帧缓冲创建失败: %s\n", error.c_str());
+            pip.destroy();
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        // 先渲染图集
+        pip.render(renderer);
+
+        int total_mismatch = 0;
+        for (int axis = 0; axis < 3; ++axis) {
+            // 单独渲染视角②
+            standalone.bind();
+            glViewport(0, 0, S, S);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            renderer.render_shadow(axis, S, S, /*binary=*/false);
+            std::vector<uint8_t> solo;
+            read_pixels(S, S, standalone.id(), solo, /*flip_rows=*/false);
+
+            // 图集里对应那一格
+            std::vector<uint8_t> cell(static_cast<size_t>(S) * S * 3, 0);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, pip.fbo());
+            std::vector<uint8_t> whole(static_cast<size_t>(S * 3) * S * 4, 0);
+            glReadPixels(0, 0, S * 3, S, GL_RGBA, GL_UNSIGNED_BYTE, whole.data());
+            for (int y = 0; y < S; ++y) {
+                for (int x = 0; x < S; ++x) {
+                    const size_t si =
+                        (static_cast<size_t>(y) * S * 3 + (axis * S + x)) * 4;
+                    const size_t di = (static_cast<size_t>(y) * S + x) * 3;
+                    cell[di + 0] = whole[si + 0];
+                    cell[di + 1] = whole[si + 1];
+                    cell[di + 2] = whole[si + 2];
+                }
+            }
+
+            int mismatch = 0;
+            for (size_t i = 0; i < solo.size(); ++i) {
+                if (solo[i] != cell[i]) ++mismatch;
+            }
+            const char* names[3] = {"X 面", "Y 面", "Z 面"};
+            std::printf("  %s：图集与小窗差异字节 %d  %s\n", names[axis], mismatch,
+                        mismatch == 0 ? "一致 ✓" : "不一致 ✗");
+            total_mismatch += mismatch;
+        }
+
+        std::printf("\n合计差异 %d 字节\n", total_mismatch);
+        const bool passed = (total_mismatch == 0);
+        std::printf("%s\n", passed ? "画中画一致性通过" : "画中画一致性未通过");
+
+        standalone.destroy();
+        pip.destroy();
         renderer.destroy();
         app.shutdown();
         return passed ? 0 : 1;
@@ -1374,17 +1626,26 @@ int main(int argc, char** argv) {
                 post_settings.tonemap ? "开" : "关", exposure, bloom_strength, vignette);
 
     Interaction interaction;
-    interaction.azimuth = azimuth;
-    interaction.elevation = elevation;
-    interaction.distance = distance;
+    interaction.ui.azimuth = azimuth;
+    interaction.ui.elevation = elevation;
+    interaction.ui.distance = distance;
+    interaction.ui.fov = fov;
+    interaction.ui.soft_samples = soft_samples;
+    interaction.ui.ao_samples = ao_samples;
+    interaction.ui.ao_radius = ao_radius;
+    interaction.ui.light_radius = light_radius;
+    interaction.ui.tonemap = (tonemap_on == 1);
+    interaction.ui.exposure = exposure;
+    interaction.ui.bloom = bloom_strength;
+    interaction.ui.vignette = vignette;
     interaction.renderer = &renderer;
-    interaction.view_mode = initial_view;
+    interaction.ui.view_mode = initial_view;
     if (cli_light_set) {
-        interaction.light_tilt[cli_light_index][0] = cli_light_tilt[0];
-        interaction.light_tilt[cli_light_index][1] = cli_light_tilt[1];
+        interaction.ui.light_tilt[cli_light_index][0] = cli_light_tilt[0];
+        interaction.ui.light_tilt[cli_light_index][1] = cli_light_tilt[1];
         renderer.set_light_tilt(cli_light_index, cli_light_tilt[0], cli_light_tilt[1]);
     }
-    if (show_room && initial_view == 0) interaction.view_mode = 0;
+    if (show_room && initial_view == 0) interaction.ui.view_mode = 0;
     glfwSetWindowUserPointer(app.window(), &interaction);
     glfwSetMouseButtonCallback(app.window(), on_mouse_button);
     glfwSetCursorPosCallback(app.window(), on_cursor_pos);
@@ -1393,6 +1654,27 @@ int main(int argc, char** argv) {
 
     std::printf("\n交互：左键拖动转相机 / 右键拖动移动当前灯 / 滚轮缩放\n");
     std::printf("      1/2/3 = 正视图(X/Y/Z)，4 = 自由环绕，0 或 ESC = 舞台，R 复位，Tab 换灯\n");
+
+    // ---- ImGui ----
+    const bool ui_enabled = !no_ui && !demo_mode && record_dir.empty();
+    shadow::PictureInPicture pip;
+    if (ui_enabled) {
+        if (!pip.init(160, &error)) {
+            std::fprintf(stderr, "画中画初始化失败: %s\n", error.c_str());
+            post.destroy();
+            renderer.destroy();
+            offscreen.destroy();
+            app.shutdown();
+            return 1;
+        }
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGui::StyleColorsDark();
+        shadow::load_cjk_font(16.0f);
+        ImGui_ImplGlfw_InitForOpenGL(app.window(), true);
+        ImGui_ImplOpenGL3_Init("#version 330");
+        std::printf("参数面板已启用（--no-ui 可关闭）\n");
+    }
 
     // 演示动画：三盏灯依次亮起，三张图依次浮现
     const auto demo_begin = std::chrono::steady_clock::now();
@@ -1404,7 +1686,7 @@ int main(int argc, char** argv) {
     };
     if (demo_mode) {
         std::printf("\n演示动画开始：%.1f 秒，三盏灯依次点亮\n", demo_seconds);
-        interaction.view_mode = 0;
+        interaction.ui.view_mode = 0;
     }
     if (!record_dir.empty()) {
         if (!demo_mode) {
@@ -1444,8 +1726,40 @@ int main(int argc, char** argv) {
             }
         }
 
-        const int mode = interaction.view_mode;
+        const int mode = interaction.ui.view_mode;
         const bool ortho_view = (mode >= 1 && mode <= 3);
+
+        // ---- 参数面板：每帧先把 UI 上的改动同步给渲染器，保证"改完下一帧就生效" ----
+        if (ui_enabled) {
+            // 画中画先渲染（它绑定自己的帧缓冲，必须在主场景之前或之后都行，
+            // 这里放前面，避免污染后面主场景的绑定状态）
+            if (interaction.ui.show_pip) pip.render(renderer);
+
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
+
+            const float frame_time = ImGui::GetIO().DeltaTime;
+            const float fps_now = frame_time > 1e-6f ? 1.0f / frame_time : 0.0f;
+            shadow::draw_ui(interaction.ui, pip.texture(), pip.thumb_size(), current_width,
+                            current_height, fps_now);
+
+            renderer.set_soft(interaction.ui.light_radius, interaction.ui.soft_samples);
+            renderer.set_ao(interaction.ui.ao_radius, interaction.ui.ao_samples);
+            for (int k = 0; k < 3; ++k) {
+                renderer.set_light_tilt(k, interaction.ui.light_tilt[k][0],
+                                        interaction.ui.light_tilt[k][1]);
+            }
+            if (!demo_mode) {
+                renderer.set_light_power(interaction.ui.light_power[0],
+                                         interaction.ui.light_power[1],
+                                         interaction.ui.light_power[2]);
+            }
+            post_settings.tonemap = interaction.ui.tonemap;
+            post_settings.exposure = interaction.ui.exposure;
+            post_settings.bloom_strength = interaction.ui.bloom;
+            post_settings.vignette = interaction.ui.vignette;
+        }
 
         if (demo_mode) {
             // 时间轴：0.6s 前全暗 → X 灯 2.0s 亮起 → Z 灯 3.4s → 地面灯 4.8s → 之后缓慢环绕
@@ -1464,7 +1778,7 @@ int main(int argc, char** argv) {
             renderer.set_light_power(px, py, pz);
             // 全部点亮后相机缓慢环绕，给镜头一点呼吸感
             const double drift = std::clamp((elapsed - 4.8) / 3.2, 0.0, 1.0);
-            interaction.azimuth = 225.0f + static_cast<float>(drift) * 10.0f;
+            interaction.ui.azimuth = 225.0f + static_cast<float>(drift) * 10.0f;
 
             if (elapsed >= demo_seconds) {
                 std::printf("演示动画结束\n");
@@ -1496,7 +1810,7 @@ int main(int argc, char** argv) {
         } else {
             glViewport(0, 0, current_width, current_height);
             const shadow::CameraParams camera = make_camera(
-                interaction.azimuth, interaction.elevation, interaction.distance, fov,
+                interaction.ui.azimuth, interaction.ui.elevation, interaction.ui.distance, fov,
                 static_cast<float>(current_width) / static_cast<float>(current_height));
             const bool room = (mode == 0);
             renderer.render(camera, current_width, current_height, shade_mode, room, room_half);
@@ -1510,6 +1824,14 @@ int main(int argc, char** argv) {
                 glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
                 glClear(GL_COLOR_BUFFER_BIT);
                 post.apply(current_width, current_height, post_settings);
+            }
+
+            // UI 也画进离屏缓冲：这样 --screenshot 截出来的图会带上界面
+            if (ui_enabled) {
+                ImGui::Render();
+                offscreen.bind();
+                glViewport(0, 0, current_width, current_height);
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             }
 
             std::vector<uint8_t> rgb;
@@ -1537,6 +1859,14 @@ int main(int argc, char** argv) {
                               current_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         }
 
+        // ---- direct 模式下 UI 直接画到默认帧缓冲 ----
+        if (ui_enabled && direct_mode) {
+            ImGui::Render();
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, current_width, current_height);
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        }
+
         app.swap();
         ++frame;
 
@@ -1553,6 +1883,13 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(std::chrono::steady_clock::now() - demo_begin).count();
         std::printf("共渲染 %d 帧，用时 %.2f 秒，平均帧率 %.1f FPS\n", frame, elapsed,
                     frame / (elapsed > 1e-6 ? elapsed : 1.0));
+    }
+
+    if (ui_enabled) {
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext();
+        pip.destroy();
     }
 
     renderer.destroy();

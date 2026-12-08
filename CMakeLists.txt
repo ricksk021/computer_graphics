@@ -83,15 +83,34 @@ add_test(NAME regularization COMMAND test_regularization)
 add_executable(shadow_solver src/cli/main_cli.cpp)
 target_link_libraries(shadow_solver PRIVATE shadow_core)
 
+# ---------------------------------------------------------------- Dear ImGui
+# 只编译 core 与 glfw/opengl3 两个 backend（不需要 demo 与 examples）。
+# opengl3 backend 默认自带一个 GL 加载器，会和 GLEW 冲突；
+# 这里用 IMGUI_IMPL_OPENGL_LOADER_CUSTOM 让它改用已包含的 GLEW。
+add_library(imgui STATIC
+    third_party/imgui/imgui.cpp
+    third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/backends/imgui_impl_glfw.cpp
+    third_party/imgui/backends/imgui_impl_opengl3.cpp)
+target_include_directories(imgui PUBLIC third_party/imgui third_party/imgui/backends)
+target_compile_definitions(imgui PUBLIC IMGUI_IMPL_OPENGL_LOADER_CUSTOM)
+# 让 opengl3 backend 这个编译单元在包含 ImGui 头之前先拿到 GLEW
+set_source_files_properties(third_party/imgui/backends/imgui_impl_opengl3.cpp
+    PROPERTIES COMPILE_FLAGS "-include GL/glew.h")
+
 # ---------------------------------------------------------------- 图形界面
 # GL 相关代码只出现在这个目标里：shadow_core 保持不依赖 OpenGL，
 # 这样命令行工具（求解器、测试）在无 GPU / 无显示的机器上照样能跑。
 add_executable(shadow_studio
     src/app/main_gui.cpp
+    src/app/ui_panel.cpp
     src/render/gl_app.cpp
     src/render/voxel_renderer.cpp
     src/render/dda_reference.cpp
-    src/render/post_process.cpp)
+    src/render/post_process.cpp
+    src/render/pip.cpp)
 target_link_libraries(shadow_studio PRIVATE shadow_core)
 
 # ---------------------------------------------------------------- OpenGL 依赖
@@ -104,6 +123,7 @@ pkg_check_modules(GLEW  REQUIRED IMPORTED_TARGET glew)
 find_package(OpenGL REQUIRED)
 
 target_link_libraries(shadow_studio PRIVATE
+    imgui
     PkgConfig::GLFW3
     PkgConfig::GLEW
     OpenGL::GL)

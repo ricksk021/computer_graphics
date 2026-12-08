@@ -42,6 +42,9 @@ compile_commands.json
 *.ppm
 *.tga
 
+# ImGui 每次运行会写出窗口布局，属于本地状态，不该进仓库
+imgui.ini
+
 # ---------- 大体积结果文件 ----------
 # 求解产物（示例文件请放 assets/，并显式提交）
 *.vox
