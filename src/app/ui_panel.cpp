@@ -138,6 +138,34 @@ bool draw_ui(UiState& state, unsigned int pip_texture, int pip_thumb, int screen
             ImGui::TextDisabled("样本 0 = 关闭");
         }
 
+        if (ImGui::CollapsingHeader("优化过程回放", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (!state.has_trace) {
+                ImGui::TextDisabled("未加载翻转日志（用 --trace 生成）");
+            } else {
+                ImGui::Text("共 %d 次翻转，当前 %.1f%%", state.trace_flips,
+                            state.replay_progress * 100.0f);
+                if (ImGui::Button(state.replay_playing ? "暂停" : "播放")) {
+                    state.replay_playing = !state.replay_playing;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("回到开始")) {
+                    state.replay_playing = false;
+                    state.replay_progress = 0.0f;
+                    changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("跳到结束")) {
+                    state.replay_playing = false;
+                    state.replay_progress = 1.0f;
+                    changed = true;
+                }
+                if (ImGui::SliderFloat("进度", &state.replay_progress, 0.0f, 1.0f, "%.3f")) {
+                    state.replay_playing = false;  // 手动拖动时暂停，避免打架
+                    changed = true;
+                }
+            }
+        }
+
         if (ImGui::CollapsingHeader("后处理", ImGuiTreeNodeFlags_DefaultOpen)) {
             changed |= ImGui::Checkbox("ACES 色调映射", &state.tonemap);
             changed |= ImGui::SliderFloat("曝光", &state.exposure, 0.2f, 2.5f, "%.2f");

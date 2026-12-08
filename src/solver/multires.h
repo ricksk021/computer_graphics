@@ -55,6 +55,9 @@ struct MultiresOptions {
 
     // 最粗一层的初始状态：false = 全空，true = 交叠初始化（见 Solver::initialize_intersection）
     bool init_intersection = false;
+
+    // 可选：记录最后一层的翻转序列（S4.2 回放用）。为空则不记录。
+    FlipTrace* trace = nullptr;
 };
 
 struct MultiresLevel {

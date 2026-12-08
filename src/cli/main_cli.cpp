@@ -51,6 +51,7 @@ void print_usage() {
     std::printf("  --prune <整数>    最终层只保留最大的 N 个连通分量（默认 0 = 不限制）\n");
     std::printf("  --min-component <整数>  丢弃小于该体素数的连通分量（默认 0 = 不限制）\n");
     std::printf("  --post <整数>     剪枝后再跑多少遍 sweep 把影子补回来（默认 0）\n");
+    std::printf("  --trace <文件>    记录最后一层的翻转序列（供 GUI 回放）\n");
     std::printf("  --seed <整数>     随机种子（默认 0）\n");
     std::printf("  --out <文件>      输出的 .vox 文件（默认 out.vox）\n");
     std::printf("  --csv <文件>      输出收敛曲线 CSV（可选）\n");
@@ -239,6 +240,7 @@ int cmd_solve(int argc, char** argv) {
     unsigned long min_component = 0;
     int post = 0;
     int repeat = 1;
+    std::string trace_path;
     bool auto_strategy = false;
     bool init_intersection = false;
     std::string shadows_dir;
@@ -329,6 +331,8 @@ int cmd_solve(int argc, char** argv) {
                 std::fprintf(stderr, "错误: --repeat 取值非法（1..256）: %s\n", value.c_str());
                 return 2;
             }
+        } else if (arg == "--trace") {
+            if (!take_value(argc, argv, i, "--trace", trace_path)) return 2;
         } else if (arg == "--dump-shadows") {
             if (!take_value(argc, argv, i, "--dump-shadows", shadows_dir)) return 2;
         } else if (arg == "--auto") {
@@ -409,6 +413,16 @@ int cmd_solve(int argc, char** argv) {
     mopt.prune_min_size = static_cast<size_t>(min_component);
     mopt.post_sweeps = post;
     mopt.init_intersection = init_intersection;
+
+    // 翻转日志（可选）：只记最后一层，供 GUI 回放
+    shadow::FlipTrace trace;
+    if (!trace_path.empty()) {
+        if (repeat > 1) {
+            std::fprintf(stderr, "错误: --trace 不能与 --repeat 同用（多策略/多种子会互相覆盖日志）\n");
+            return 2;
+        }
+        mopt.trace = &trace;
+    }
 
     std::printf("求解: %s\n", target_path.c_str());
     std::printf("  网格 %d³，视图 %zu，目标图 %dx%d\n", res, targets.count(), targets.width(),
@@ -569,6 +583,15 @@ int cmd_solve(int argc, char** argv) {
         return 1;
     }
     std::printf("已写出体素文件: %s\n", out_path.c_str());
+
+    if (!trace_path.empty()) {
+        if (!trace.save(trace_path)) {
+            std::fprintf(stderr, "保存翻转日志失败: %s\n", trace_path.c_str());
+            return 1;
+        }
+        std::printf("已写出翻转日志: %s（%zu 条翻转，基准网格 %d³）\n", trace_path.c_str(),
+                    trace.size(), trace.nx());
+    }
 
     if (!csv_path.empty()) {
         std::FILE* f = std::fopen(csv_path.c_str(), "w");

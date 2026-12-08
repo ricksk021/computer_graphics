@@ -20,6 +20,7 @@
 #include "render/post_process.h"
 #include "render/voxel_renderer.h"
 #include "solver/projector.h"
+#include "solver/trace.h"
 
 #include <algorithm>
 #include <chrono>
@@ -405,6 +406,10 @@ int main(int argc, char** argv) {
     bool verify_demo = false;
     bool verify_pip = false;
     bool verify_ui = false;
+    bool verify_replay = false;
+    float replay_progress_initial = 1.0f;
+    bool replay_play_initial = false;
+    std::string trace_path;
     bool demo_mode = false;
     double demo_seconds = 8.0;
     bool no_ui = false;
@@ -413,11 +418,12 @@ int main(int argc, char** argv) {
     std::string target_path;
     int tonemap_on = 1;
     float exposure = 1.0f;
-    float bloom_strength = 0.55f;
-    float vignette = 0.35f;
-    int soft_samples = 0;
-    float light_radius = 0.12f;
-    int ao_samples = 0;
+    // 默认值 = 演示配置（软阴影 12 + AO 8 + 泛光 0.25）
+    float bloom_strength = 0.25f;
+    float vignette = 0.3f;
+    int soft_samples = 12;
+    float light_radius = 0.25f;
+    int ao_samples = 8;
     float ao_radius = 0.25f;
     int initial_view = 0;
     int cli_light_index = -1;
@@ -475,6 +481,36 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-ui") {
             verify_ui = true;
+            continue;
+        }
+        if (arg == "--trace") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --trace 缺少文件\n");
+                return 2;
+            }
+            trace_path = argv[++i];
+            continue;
+        }
+        if (arg == "--verify-replay") {
+            verify_replay = true;
+            continue;
+        }
+        if (arg == "--replay-progress") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --replay-progress 缺少取值\n");
+                return 2;
+            }
+            float value = 0.0f;
+            if (!parse_float(argv[++i], value) || value < 0.0f || value > 1.0f) {
+                std::fprintf(stderr, "错误: --replay-progress 取值非法（0..1）\n");
+                return 2;
+            }
+            replay_progress_initial = value;
+            continue;
+        }
+        if (arg == "--replay-play") {
+            replay_play_initial = true;
+            if (replay_progress_initial > 0.999f) replay_progress_initial = 0.0f;
             continue;
         }
         if (arg == "--demo") {
@@ -705,6 +741,26 @@ int main(int argc, char** argv) {
             return 1;
         }
     } else {
+        // 没有指定 --vox 时优先加载演示主模型（自洽 torus、128³、误差 1.52%），
+        // 这样 `./shadow_studio` 直接跑起来看到的就是答辩用的那一版。
+        //
+        // 但几何对拍（--verify）的参考是**解析球体**，必须用内置球体：
+        // 早先默认形体就是球体，改成加载 torus 之后对拍数字会凭空变差——
+        // 换掉验证对象而不是代码出错，属于"测量工具被悄悄改掉"的典型情况。
+        const std::string demo_model = "assets/models/torus128.vox";
+        std::FILE* probe = verify_mode ? nullptr : std::fopen(demo_model.c_str(), "rb");
+        if (probe != nullptr) {
+            std::fclose(probe);
+            const shadow::io::Result loaded = shadow::io::load_vox(demo_model, grid);
+            if (loaded.ok() && grid.channels() == 1) {
+                std::printf("已加载演示模型: %s\n", demo_model.c_str());
+                vox_path = demo_model;  // 供后续提示使用
+            } else {
+                std::fprintf(stderr, "演示模型读取失败，改用内置形体\n");
+            }
+        }
+    }
+    if (grid.voxel_count() == 0) {
         if (builtin == "cube") {
             grid = make_cube(48);
         } else if (builtin == "marker") {
@@ -750,6 +806,30 @@ int main(int argc, char** argv) {
     }
     renderer.set_soft(light_radius, soft_samples);
     renderer.set_ao(ao_radius, ao_samples);
+
+    // ---- 翻转日志（S4.2 回放）----
+    shadow::FlipTrace replay_trace;
+    bool replay_loaded = false;
+    if (!trace_path.empty()) {
+        std::string terr;
+        if (!replay_trace.load(trace_path, &terr)) {
+            std::fprintf(stderr, "读取翻转日志失败: %s\n", terr.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+        if (replay_trace.nx() != grid.nx() || replay_trace.ny() != grid.ny() ||
+            replay_trace.nz() != grid.nz()) {
+            std::fprintf(stderr, "翻转日志的网格 %d³ 与体素文件的 %d³ 不一致\n", replay_trace.nx(),
+                         grid.nx());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+        replay_loaded = true;
+        std::printf("翻转日志: %s（%zu 条翻转，%d³）\n", trace_path.c_str(), replay_trace.size(),
+                    replay_trace.nx());
+    }
 
     int fb_width = 0;
     int fb_height = 0;
@@ -831,6 +911,66 @@ int main(int argc, char** argv) {
 
         fbo.destroy();
         marker_renderer.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 回放一致性自检 ----
+    // 要求：回放到最后一帧必须与直接加载最终 .vox 完全一致。
+    if (verify_replay) {
+        std::printf("\n===== 回放一致性自检 =====\n");
+        if (!replay_loaded) {
+            std::fprintf(stderr, "错误: --verify-replay 需要 --trace 指定翻转日志\n");
+            renderer.destroy();
+            app.shutdown();
+            return 2;
+        }
+
+        std::printf("日志: %s，%zu 条翻转，网格 %d³\n", trace_path.c_str(), replay_trace.size(),
+                    replay_trace.nx());
+
+        // 从起始状态 + 全部翻转重建
+        std::vector<uint8_t> replayed;
+        replay_trace.apply_to(replayed, replay_trace.size());
+
+        // 与直接加载的 .vox 比较
+        size_t mismatch = 0;
+        size_t replayed_on = 0;
+        size_t loaded_on = 0;
+        for (size_t i = 0; i < replayed.size(); ++i) {
+            const int a = replayed[i] != 0 ? 1 : 0;
+            const int b = grid.bytes()[i] != 0 ? 1 : 0;
+            replayed_on += static_cast<size_t>(a);
+            loaded_on += static_cast<size_t>(b);
+            if (a != b) ++mismatch;
+        }
+
+        // 顺便看一眼中间状态：优化是"先加后删"的（贪心先铺满、再剪枝精修），
+        // 所以 25% 时的体素数不一定比终态少——只要与终态不同，就说明回放是在放过程。
+        std::vector<uint8_t> quarter;
+        replay_trace.apply_to(quarter, replay_trace.size() / 4);
+        size_t quarter_on = 0;
+        size_t quarter_diff = 0;
+        for (size_t i = 0; i < quarter.size(); ++i) {
+            const int a = quarter[i] != 0 ? 1 : 0;
+            if (a) ++quarter_on;
+            if (a != (replayed[i] != 0 ? 1 : 0)) ++quarter_diff;
+        }
+
+        std::printf("  回放重建占据 %zu 个体素，直接加载 %zu 个，不一致 %zu 个\n", replayed_on,
+                    loaded_on, mismatch);
+        std::printf("  回放到 25%% 时占据 %zu 个体素，与终态相差 %zu 个\n", quarter_on,
+                    quarter_diff);
+
+        const bool same = (mismatch == 0);
+        const bool evolving = (quarter_diff > 0);
+        std::printf("  末帧一致：%s\n", same ? "是 ✓" : "否 ✗");
+        std::printf("  过程在变化：%s\n", evolving ? "是 ✓" : "否 ✗（中间帧与终态相同）");
+
+        const bool passed = same && evolving;
+        std::printf("\n%s\n", passed ? "回放一致性通过" : "回放一致性未通过");
+
         renderer.destroy();
         app.shutdown();
         return passed ? 0 : 1;
@@ -1640,6 +1780,10 @@ int main(int argc, char** argv) {
     interaction.ui.vignette = vignette;
     interaction.renderer = &renderer;
     interaction.ui.view_mode = initial_view;
+    interaction.ui.has_trace = replay_loaded;
+    interaction.ui.trace_flips = static_cast<int>(replay_trace.size());
+    interaction.ui.replay_progress = replay_progress_initial;
+    interaction.ui.replay_playing = replay_play_initial;
     if (cli_light_set) {
         interaction.ui.light_tilt[cli_light_index][0] = cli_light_tilt[0];
         interaction.ui.light_tilt[cli_light_index][1] = cli_light_tilt[1];
@@ -1711,6 +1855,16 @@ int main(int argc, char** argv) {
                     static_cast<int>(demo_seconds * record_fps));
     }
 
+    // 回放状态
+    int applied_flips = static_cast<int>(replay_trace.size());
+    auto replay_begin = std::chrono::steady_clock::now();
+    double replay_last = 0.0;
+
+    // 起始进度若不是 100%，先把状态调过去，避免第一帧显示终态
+    if (replay_loaded && replay_progress_initial < 0.999f) {
+        applied_flips = -1;  // 强制在首帧按进度重建
+    }
+
     int frame = 0;
     while (!app.should_close()) {
         app.poll();
@@ -1728,6 +1882,47 @@ int main(int argc, char** argv) {
 
         const int mode = interaction.ui.view_mode;
         const bool ortho_view = (mode >= 1 && mode <= 3);
+
+        // ---- 回放：按进度重建占据状态并重新上传 ----
+        if (replay_loaded) {
+            const double now =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - replay_begin)
+                    .count();
+            const double dt = std::clamp(now - replay_last, 0.0, 0.2);
+            replay_last = now;
+
+            if (interaction.ui.replay_playing) {
+                interaction.ui.replay_progress += static_cast<float>(dt) * 0.18f;
+                if (interaction.ui.replay_progress >= 1.0f) {
+                    interaction.ui.replay_progress = 1.0f;
+                    interaction.ui.replay_playing = false;
+                }
+            }
+
+            const int want =
+                static_cast<int>(interaction.ui.replay_progress *
+                                     static_cast<float>(replay_trace.size()) +
+                                 0.5f);
+            // 重建占据状态要重算法线纹理并整块上传，成本不低。
+            // 因此把状态更新限到 30Hz，渲染本身仍跑满帧率——两者解耦。
+            static double last_grid_update = 0.0;
+            const bool time_ok = (now - last_grid_update) >= (1.0 / 30.0);
+            if (want != applied_flips && (time_ok || want == 0 || want == static_cast<int>(replay_trace.size()))) {
+                std::vector<uint8_t> occ;
+                replay_trace.apply_to(occ, static_cast<size_t>(want));
+                shadow::VoxelGrid g(grid.nx(), grid.ny(), grid.nz(), 1, 0);
+                for (size_t i = 0; i < occ.size(); ++i) {
+                    g.bytes()[i] = occ[i] != 0 ? 255 : 0;
+                }
+                std::string gerr;
+                if (renderer.set_grid(g, &gerr)) {
+                    applied_flips = want;
+                    last_grid_update = now;
+                } else {
+                    std::fprintf(stderr, "回放上传失败: %s\n", gerr.c_str());
+                }
+            }
+        }
 
         // ---- 参数面板：每帧先把 UI 上的改动同步给渲染器，保证"改完下一帧就生效" ----
         if (ui_enabled) {
@@ -1878,7 +2073,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "警告: 存在未处理的 GL 错误 0x%x\n", gl_error);
     }
 
-    if (demo_mode && frame > 0) {
+    if ((demo_mode || replay_loaded) && frame > 0) {
         const double elapsed =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - demo_begin).count();
         std::printf("共渲染 %d 帧，用时 %.2f 秒，平均帧率 %.1f FPS\n", frame, elapsed,

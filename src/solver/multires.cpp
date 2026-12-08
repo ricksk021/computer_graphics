@@ -124,6 +124,17 @@ MultiresOutcome solve_multires(const std::vector<Axis>& axes, const TargetSet& t
 
         info.energy_before = solver.energy();
 
+        // 翻转日志只记最后一层：各层体素索引空间不同，混在一起无法回放。
+        // 这里先把该层的起始状态存为基准，之后的优化/剪枝/精修都会被记录。
+        const bool is_last_level = (level + 1 == schedule.size());
+        if (options.trace != nullptr && is_last_level) {
+            if (!options.trace->set_base(res, res, res, solver.occupancy())) {
+                outcome.error = "翻转日志初始化失败";
+                return outcome;
+            }
+            solver.set_trace(options.trace);
+        }
+
         OptimizeOptions opt;
         opt.max_restarts = budget(options.base_restarts, static_cast<int>(level), 1);
         opt.max_sweeps_per_restart = budget(options.base_sweeps, static_cast<int>(level), 1);

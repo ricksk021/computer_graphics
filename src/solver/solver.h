@@ -19,6 +19,7 @@
 #include "core/image.h"
 #include "core/voxel.h"
 #include "solver/projector.h"
+#include "solver/trace.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,10 @@ public:
 
     // 把占据状态重置为全 0 或全 1，并完整重算内部状态
     void reset(uint8_t fill = 0);
+
+    // 挂上翻转日志后，每次真正改变状态都会记一条（S4.2 回放用）。
+    // 传 nullptr 关闭。
+    void set_trace(FlipTrace* trace) { trace_ = trace; }
 
     // 交叠初始化：只有当体素 v 在**每一个**视图里的全部足迹像素都属于
     // "目标应为影子"的区域时，才允许把 v 置为占据。
@@ -146,6 +151,7 @@ private:
 
     Projector projector_;
     std::vector<ViewSpec> views_;  // 冗余保存一份，省去频繁访问 projector_
+    FlipTrace* trace_ = nullptr;   // 可选：翻转日志
     std::vector<std::vector<uint8_t>> targets_;  // [k][p]，0 或 1
     std::vector<std::vector<int32_t>> cov_;      // [k][p]，覆盖计数
     std::vector<uint8_t> occ_;                   // [v]，0 或 1

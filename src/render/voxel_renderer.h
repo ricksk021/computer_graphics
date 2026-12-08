@@ -86,10 +86,10 @@ private:
     float light_tilt_[3][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
 
     // 软阴影 / AO
-    float light_radius_ = 0.12f;
-    int soft_samples_ = 0;   // 默认关闭 = 硬阴影
+    float light_radius_ = 0.25f;
+    int soft_samples_ = 12;  // 默认开软阴影（演示配置）
     float ao_radius_ = 0.25f;
-    int ao_samples_ = 0;     // 默认关闭
+    int ao_samples_ = 8;     // 默认开 AO
 
     float light_power_[3] = {1.0f, 1.0f, 1.0f};
 };

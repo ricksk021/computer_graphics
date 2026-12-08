@@ -43,6 +43,7 @@ add_library(shadow_core STATIC
     src/solver/solver.cpp
     src/solver/optimizer.cpp
     src/solver/multires.cpp
+    src/solver/trace.cpp
     src/solver/components.cpp
 )
 target_include_directories(shadow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

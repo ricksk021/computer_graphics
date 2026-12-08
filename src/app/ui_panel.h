@@ -23,22 +23,29 @@ struct UiState {
     // 灯光
     float light_tilt[3][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
     float light_power[3] = {1.0f, 1.0f, 1.0f};
-    float light_radius = 0.12f;
+    float light_radius = 0.25f;
 
-    // 渲染质量
-    int soft_samples = 0;
-    int ao_samples = 0;
+    // 渲染质量。默认开软阴影与 AO：演示用的就是这套（S4.1 调定）
+    int soft_samples = 12;
+    int ao_samples = 8;
     float ao_radius = 0.25f;
 
     // 后处理
     bool tonemap = true;
     float exposure = 1.0f;
-    float bloom = 0.55f;
-    float vignette = 0.35f;
+    // 泛光默认压到 0.25：默认值 0.55 时墙面的光晕会把影子边缘"糊"掉
+    float bloom = 0.25f;
+    float vignette = 0.3f;
 
     // 画中画
     bool show_pip = true;
     bool show_panel = true;
+
+    // 优化过程回放（S4.2）。has_trace 由主程序在加载日志后置位。
+    bool has_trace = false;
+    int trace_flips = 0;
+    bool replay_playing = false;
+    float replay_progress = 1.0f;  // 0..1，1 = 最终状态
 };
 
 // 画整个界面。返回 true 表示本帧有任何参数被改动。

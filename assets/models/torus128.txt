@@ -1,0 +1,14 @@
+演示用主模型：torus128.vox
+=====================================
+生成方式（可完整复现）：
+
+  ./build/shadow_solver gen-solid --shape torus --res 128 --size 128 --out <目录>
+
+  ./build/shadow_solver solve --target <目录>/torus.tgt \
+      --res 128 --multires 8 --seed 1 \
+      --degree 3 --prune 3 --post 16 \
+      --out assets/models/torus128.vox
+
+结果：数据误差 1.52%，连通分量 3 个，耗时 18.3 秒（RTX 3050 / WSL2）
+注意：用 --auto --repeat 3 的完整配置在 128³ 下会跑超过 20 分钟仍不结束，
+      演示用途请用上面这份轻量配置。

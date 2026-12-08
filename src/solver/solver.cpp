@@ -279,6 +279,11 @@ void Solver::set(size_t v, uint8_t value) {
     } else {
         --occupied_;
     }
+
+    // 翻转日志：到这里状态已经真的变了，记一条供 S4.2 回放
+    if (trace_ != nullptr) {
+        trace_->record(static_cast<uint32_t>(v), target_value);
+    }
 }
 
 int64_t Solver::recompute_energy() {
@@ -338,6 +343,17 @@ void Solver::to_voxel_grid(VoxelGrid& out) const {
 
 bool Solver::set_occupancy(const std::vector<uint8_t>& values) {
     if (!valid_ || values.size() != occ_.size()) return false;
+
+    // 挂了翻转日志时走 set() 逐个体素改，这样上采样、剪枝这些批量操作
+    // 也会被完整记录——否则"回放到最后一帧"就对不上最终结果。
+    if (trace_ != nullptr) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            const uint8_t want = normalize(values[i]);
+            if (occ_[i] != want) set(i, want);
+        }
+        return true;
+    }
+
     for (size_t i = 0; i < values.size(); ++i) {
         occ_[i] = normalize(values[i]);
     }
