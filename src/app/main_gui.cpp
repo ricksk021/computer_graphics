@@ -43,6 +43,9 @@ void print_usage() {
     std::printf("  --verify             DDA 自动对拍（8 个方位角），结果打印后退出\n");
     std::printf("  --verify-shadow      影子图对拍：GPU 影子 vs CPU 投影器三视图\n");
     std::printf("  --verify-camera      相机朝向自检：标记体必须出现在画面右上角\n");
+    std::printf("  --verify-light       拖灯自检：连续偏转灯光，检查影子是否连续变形\n");
+    std::printf("  --view <0..4>        初始视角（0 舞台 / 1-3 正视图 / 4 自由环绕）\n");
+    std::printf("  --light-tilt <i> <a> <b>  把第 i 盏灯（0/1/2）偏转 (a,b) 弧度\n");
     std::printf("  --room               渲染三面墙与地面（默认关闭，只画雕塑）\n");
     std::printf("  --shadow-size <像素> 影子图对拍用的图像边长（默认 128）\n");
     std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048）\n");
@@ -229,6 +232,130 @@ bool write_png(const std::string& path, int width, int height, const std::vector
 
 }  // namespace
 
+// ---------------------------------------------------------------- 交互状态
+// 视角模式：
+//   0 = 视角① 舞台全景（三面墙 + 影子，鼠标左键轨道旋转）
+//   1/2/3 = 视角② 正交正视图（分别对应 X / Y / Z 三块接影面）
+//   4 = 视角③ 自由环绕（只看雕塑，没有房间）
+// 鼠标：左键拖动 = 转相机，右键拖动 = 移动当前灯，滚轮 = 缩放
+// 键盘：1/2/3 切正视图，4 自由环绕，0 或 ESC 回舞台；R 复位；Tab 切换当前灯
+struct Interaction {
+    float azimuth = 225.0f;
+    float elevation = 16.0f;
+    float distance = 5.6f;
+    int view_mode = 0;
+    int active_light = 0;
+    bool drag_camera = false;
+    bool drag_light = false;
+    double last_x = 0.0;
+    double last_y = 0.0;
+    shadow::VoxelRenderer* renderer = nullptr;
+    float light_tilt[3][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+};
+
+float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+void reset_interaction(Interaction& st) {
+    st.azimuth = 225.0f;
+    st.elevation = 16.0f;
+    st.distance = 5.6f;
+    st.view_mode = 0;
+    for (int k = 0; k < 3; ++k) {
+        st.light_tilt[k][0] = 0.0f;
+        st.light_tilt[k][1] = 0.0f;
+        if (st.renderer) st.renderer->set_light_tilt(k, 0.0f, 0.0f);
+    }
+}
+
+void on_mouse_button(GLFWwindow* window, int button, int action, int /*mods*/) {
+    auto* st = static_cast<Interaction*>(glfwGetWindowUserPointer(window));
+    if (st == nullptr) return;
+    if (button == GLFW_MOUSE_BUTTON_LEFT) st->drag_camera = (action == GLFW_PRESS);
+    if (button == GLFW_MOUSE_BUTTON_RIGHT) st->drag_light = (action == GLFW_PRESS);
+    if (action == GLFW_PRESS) glfwGetCursorPos(window, &st->last_x, &st->last_y);
+}
+
+void on_cursor_pos(GLFWwindow* window, double x, double y) {
+    auto* st = static_cast<Interaction*>(glfwGetWindowUserPointer(window));
+    if (st == nullptr) return;
+
+    const double dx = x - st->last_x;
+    const double dy = y - st->last_y;
+    st->last_x = x;
+    st->last_y = y;
+
+    if (st->drag_camera) {
+        st->azimuth -= static_cast<float>(dx) * 0.35f;
+        st->elevation = clampf(st->elevation + static_cast<float>(dy) * 0.35f, -80.0f, 80.0f);
+        // 方位角归一到 [0,360)，避免长时间拖动后数值过大
+        while (st->azimuth < 0.0f) st->azimuth += 360.0f;
+        while (st->azimuth >= 360.0f) st->azimuth -= 360.0f;
+    } else if (st->drag_light) {
+        const int k = st->active_light;
+        st->light_tilt[k][0] = clampf(st->light_tilt[k][0] + static_cast<float>(dx) * 0.004f,
+                                      -0.55f, 0.55f);
+        st->light_tilt[k][1] = clampf(st->light_tilt[k][1] + static_cast<float>(dy) * 0.004f,
+                                      -0.55f, 0.55f);
+        if (st->renderer) {
+            st->renderer->set_light_tilt(k, st->light_tilt[k][0], st->light_tilt[k][1]);
+        }
+    }
+}
+
+void on_scroll(GLFWwindow* window, double /*dx*/, double dy) {
+    auto* st = static_cast<Interaction*>(glfwGetWindowUserPointer(window));
+    if (st == nullptr) return;
+    st->distance = clampf(st->distance * std::exp(static_cast<float>(-dy) * 0.10f), 1.6f, 14.0f);
+}
+
+void on_key(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
+    auto* st = static_cast<Interaction*>(glfwGetWindowUserPointer(window));
+    if (st == nullptr) return;
+    if (action != GLFW_PRESS) return;
+
+    switch (key) {
+        case GLFW_KEY_1:
+            st->view_mode = 1;
+            std::printf("视角② 正视图：X 面（接收 X 方向光的影子）\n");
+            break;
+        case GLFW_KEY_2:
+            st->view_mode = 2;
+            std::printf("视角② 正视图：Y 面（地面，接收竖直方向光的影子）\n");
+            break;
+        case GLFW_KEY_3:
+            st->view_mode = 3;
+            std::printf("视角② 正视图：Z 面（接收 Z 方向光的影子）\n");
+            break;
+        case GLFW_KEY_4:
+            st->view_mode = 4;
+            std::printf("视角③ 自由环绕\n");
+            break;
+        case GLFW_KEY_0:
+            st->view_mode = 0;
+            std::printf("视角① 舞台全景\n");
+            break;
+        case GLFW_KEY_ESCAPE:
+            // 非默认视角时先回默认，已经在默认再按才退出
+            if (st->view_mode != 0) {
+                st->view_mode = 0;
+                std::printf("视角① 舞台全景\n");
+            } else {
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+            break;
+        case GLFW_KEY_R:
+            reset_interaction(*st);
+            std::printf("已复位：相机回到默认，灯光回到轴向\n");
+            break;
+        case GLFW_KEY_TAB:
+            st->active_light = (st->active_light + 1) % 3;
+            std::printf("当前灯：%d（右键拖动可偏转）\n", st->active_light);
+            break;
+        default:
+            break;
+    }
+}
+
 int main(int argc, char** argv) {
     int width = 1280;
     int height = 720;
@@ -246,6 +373,11 @@ int main(int argc, char** argv) {
     int shadow_size = 128;
     bool verify_shadow = false;
     bool verify_camera = false;
+    bool verify_light = false;
+    int initial_view = 0;
+    int cli_light_index = -1;
+    float cli_light_tilt[2] = {0.0f, 0.0f};
+    bool cli_light_set = false;
     bool show_room = false;
     float room_half = 2.4f;
     int shade_mode = 0;  // 0 = 光照，1 = 纯色，2 = 法线，3 = 梯度模长
@@ -274,6 +406,39 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-camera") {
             verify_camera = true;
+            continue;
+        }
+        if (arg == "--verify-light") {
+            verify_light = true;
+            continue;
+        }
+        if (arg == "--view" || arg == "--light-tilt") {
+            if (arg == "--view") {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "错误: --view 缺少取值\n");
+                    return 2;
+                }
+                if (!parse_int(argv[++i], initial_view) || initial_view < 0 || initial_view > 4) {
+                    std::fprintf(stderr, "错误: --view 取值非法（0..4）\n");
+                    return 2;
+                }
+            } else {
+                if (i + 3 >= argc) {
+                    std::fprintf(stderr, "错误: --light-tilt 需要 3 个取值\n");
+                    return 2;
+                }
+                int index = 0;
+                float a = 0.0f, b = 0.0f;
+                if (!parse_int(argv[++i], index) || index < 0 || index > 2 ||
+                    !parse_float(argv[++i], a) || !parse_float(argv[++i], b)) {
+                    std::fprintf(stderr, "错误: --light-tilt 取值非法\n");
+                    return 2;
+                }
+                cli_light_index = index;
+                cli_light_tilt[0] = a;
+                cli_light_tilt[1] = b;
+                cli_light_set = true;
+            }
             continue;
         }
         if (arg == "--room") {
@@ -492,6 +657,85 @@ int main(int argc, char** argv) {
         return passed ? 0 : 1;
     }
 
+    // ---- 拖灯自检：连续偏转灯光，影子必须连续变形 ----
+    // 判据：相邻两帧的差异不能出现"跳变"（远大于平均水平），
+    //       且任何一帧都不能整片发黑（NaN 或着色出错的表现）。
+    if (verify_light) {
+        const int vw = 320;
+        const int vh = 240;
+        std::printf("\n===== 拖灯自检 =====\n");
+        std::printf("把 +x 墙那盏灯从轴向连续偏转到 0.5 弧度，共 24 步\n\n");
+
+        shadow::Framebuffer fbo;
+        if (!fbo.init(vw, vh, &error)) {
+            std::fprintf(stderr, "帧缓冲创建失败: %s\n", error.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        const int steps = 24;
+        std::vector<uint8_t> prev_rgb;
+        double max_diff_ratio = 0.0;
+        double sum_diff_ratio = 0.0;
+        int compared = 0;
+        bool black_frame = false;
+
+        for (int s = 0; s <= steps; ++s) {
+            const float tilt = 0.5f * static_cast<float>(s) / static_cast<float>(steps);
+            renderer.set_light_tilt(0, tilt, 0.0f);
+
+            fbo.bind();
+            glViewport(0, 0, vw, vh);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            const shadow::CameraParams camera = make_camera(225.0f, 16.0f, 5.6f, 45.0f,
+                                                            static_cast<float>(vw) / vh);
+            renderer.render(camera, vw, vh, 0, /*show_room=*/true, 2.4f);
+
+            std::vector<uint8_t> rgb;
+            read_pixels(vw, vh, fbo.id(), rgb);
+
+            size_t bright = 0;
+            for (int p = 0; p < vw * vh; ++p) {
+                const int lum = rgb[p * 3] * 30 + rgb[p * 3 + 1] * 59 + rgb[p * 3 + 2] * 11;
+                if (lum > 20 * 100) ++bright;
+            }
+            if (bright < 100) black_frame = true;
+
+            if (!prev_rgb.empty()) {
+                size_t diff = 0;
+                for (int p = 0; p < vw * vh; ++p) {
+                    const int d = std::abs(static_cast<int>(rgb[p * 3]) -
+                                           static_cast<int>(prev_rgb[p * 3]));
+                    if (d > 12) ++diff;
+                }
+                const double ratio = static_cast<double>(diff) / (vw * vh) * 100.0;
+                sum_diff_ratio += ratio;
+                ++compared;
+                if (ratio > max_diff_ratio) max_diff_ratio = ratio;
+                if (s % 4 == 0 || s == steps) {
+                    std::printf("  步 %2d  偏转 %.3f 弧度  与上一帧差异 %5.2f%%\n", s, tilt, ratio);
+                }
+            }
+            prev_rgb = rgb;
+        }
+
+        const double mean_diff = compared > 0 ? sum_diff_ratio / compared : 0.0;
+        std::printf("\n  相邻帧平均差异 %.2f%%，最大 %.2f%%\n", mean_diff, max_diff_ratio);
+        std::printf("  黑屏检查：%s\n", black_frame ? "存在黑屏 ✗" : "无黑屏 ✓");
+
+        // 允许个别帧差异大一些（影子边缘扫过），但不能离谱到整屏跳变
+        const bool smooth = !black_frame && max_diff_ratio < 25.0;
+        std::printf("\n%s\n", smooth ? "拖灯自检通过（影子连续变形）" : "拖灯自检未通过");
+
+        renderer.set_light_tilt(0, 0.0f, 0.0f);
+        fbo.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return smooth ? 0 : 1;
+    }
+
     // ---- 影子图对拍：GPU 影子 vs CPU 投影器 ----
     // 这是 S2.4 的核心验证：两套投影实现（求解器的足迹表 / 渲染器的轴向查找）
     // 必须对同一体素网格给出逐像素完全相同的影子。
@@ -654,6 +898,28 @@ int main(int argc, char** argv) {
     }
 
     // ---- 交互模式 ----
+    // 命令行给的 azimuth/elevation/distance 作为初始值，之后由鼠标改动
+    Interaction interaction;
+    interaction.azimuth = azimuth;
+    interaction.elevation = elevation;
+    interaction.distance = distance;
+    interaction.renderer = &renderer;
+    interaction.view_mode = initial_view;
+    if (cli_light_set) {
+        interaction.light_tilt[cli_light_index][0] = cli_light_tilt[0];
+        interaction.light_tilt[cli_light_index][1] = cli_light_tilt[1];
+        renderer.set_light_tilt(cli_light_index, cli_light_tilt[0], cli_light_tilt[1]);
+    }
+    if (show_room && initial_view == 0) interaction.view_mode = 0;
+    glfwSetWindowUserPointer(app.window(), &interaction);
+    glfwSetMouseButtonCallback(app.window(), on_mouse_button);
+    glfwSetCursorPosCallback(app.window(), on_cursor_pos);
+    glfwSetScrollCallback(app.window(), on_scroll);
+    glfwSetKeyCallback(app.window(), on_key);
+
+    std::printf("\n交互：左键拖动转相机 / 右键拖动移动当前灯 / 滚轮缩放\n");
+    std::printf("      1/2/3 = 正视图(X/Y/Z)，4 = 自由环绕，0 或 ESC = 舞台，R 复位，Tab 换灯\n");
+
     int frame = 0;
     while (!app.should_close()) {
         app.poll();
@@ -669,19 +935,28 @@ int main(int argc, char** argv) {
             }
         }
 
-        const shadow::CameraParams camera =
-            make_camera(azimuth, elevation, distance, fov,
-                        static_cast<float>(current_width) / static_cast<float>(current_height));
-
         if (direct_mode) {
             shadow::Framebuffer::unbind();
         } else {
             offscreen.bind();
         }
-        glViewport(0, 0, current_width, current_height);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-        renderer.render(camera, current_width, current_height, shade_mode, show_room, room_half);
+
+        const int mode = interaction.view_mode;
+        if (mode >= 1 && mode <= 3) {
+            // 视角②：正交正视图。用居中的正方形视口，避免图像被拉伸
+            const int side = std::min(current_width, current_height);
+            glViewport((current_width - side) / 2, (current_height - side) / 2, side, side);
+            renderer.render_shadow(mode - 1, side, side, /*binary=*/false);
+        } else {
+            glViewport(0, 0, current_width, current_height);
+            const shadow::CameraParams camera = make_camera(
+                interaction.azimuth, interaction.elevation, interaction.distance, fov,
+                static_cast<float>(current_width) / static_cast<float>(current_height));
+            const bool room = (mode == 0);
+            renderer.render(camera, current_width, current_height, shade_mode, room, room_half);
+        }
 
         if (!direct_mode) {
             std::vector<uint8_t> rgb;

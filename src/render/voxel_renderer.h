@@ -33,11 +33,19 @@ public:
     void render(const CameraParams& camera, int width, int height, int shade_mode = 0,
                 bool show_room = false, float room_half = 2.4f);
 
+    // 灯光的横向偏转（弧度）。索引 0/1/2 对应 +x 墙 / 地面 / +z 墙，
+    // 每项是 (切向1, 切向2) 的偏移量。全 0 时严格轴向，与求解器的投影一致。
+    void set_light_tilt(int index, float t1, float t2);
+    float light_tilt(int index, int component) const {
+        return light_tilt_[index & 3][component & 1];
+    }
+
     // 正交影子图：渲染"视图 axis 上的影子"到当前帧缓冲（不经过相机）。
     // 像素 (i,j) 与 CPU 投影器的采样规则严格一致：像素中心映射回体素索引后沿轴查找。
     // 这是 S2.4 交叉验证的核心——GPU 结果必须与 CPU 求解器的三视图逐像素相同。
     bool init_shadow_pass(std::string* error);
-    void render_shadow(int axis, int width, int height);
+    // binary = true 输出纯黑白（对拍用），false 按墙面配色（显示用）
+    void render_shadow(int axis, int width, int height, bool binary = true);
 
     bool ready() const { return program_.id() != 0 && texture_ != 0; }
 
@@ -60,6 +68,9 @@ private:
     unsigned int normal_texture_ = 0;
 
     int grid_res_[3] = {0, 0, 0};
+
+    // 三盏灯的横向偏转
+    float light_tilt_[3][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
 };
 
 }  // namespace shadow

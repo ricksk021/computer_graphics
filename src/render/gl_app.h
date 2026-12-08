@@ -111,6 +111,9 @@ public:
     const char* gl_version() const;
     const char* gl_renderer() const;
 
+    // 供上层安装自己的输入回调（键盘/鼠标）
+    GLFWwindow* window() const { return window_; }
+
 private:
     GLFWwindow* window_ = nullptr;
     bool glfw_ready_ = false;

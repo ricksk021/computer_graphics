@@ -143,41 +143,22 @@ uniform float uAspect;
 uniform int   uShadeMode;   // 0 = 光照，1 = 纯色，2 = 法线可视化，3 = 表面点
 uniform int   uShowRoom;    // 1 = 显示三面墙与地面
 uniform float uRoomHalf;    // 房间半尺寸
+uniform vec3  uLight0;      // 三盏灯的方向（从墙指向光源，已归一化）
+uniform vec3  uLight1;
+uniform vec3  uLight2;
 
-// 沿轴查找是否有占据体素挡光（与 CPU 投影器同一规则，只是按格查表）
-bool occluded_along(int axis, ivec2 idx, ivec3 n) {
-    const int MAXN = 512;
-    if (axis == 0) {
-        for (int x = n.x - 1; x >= 0 && x < MAXN; --x)
-            if (texelFetch(uVoxels, ivec3(x, idx.x, idx.y), 0).r > 0.5) return true;
-    } else if (axis == 1) {
-        for (int y = n.y - 1; y >= 0 && y < MAXN; --y)
-            if (texelFetch(uVoxels, ivec3(idx.x, y, idx.y), 0).r > 0.5) return true;
-    } else {
-        for (int z = n.z - 1; z >= 0 && z < MAXN; --z)
-            if (texelFetch(uVoxels, ivec3(idx.x, idx.y, z), 0).r > 0.5) return true;
-    }
-    return false;
-}
+// 前向声明：定义在 safe_div 之后（GLSL 330 支持函数原型）
+bool occluded(vec3 ro, vec3 rd, ivec3 n);
 
 // 墙面着色：axis 指明这面墙接收哪个轴向光的影子
 // axis 0 -> +x 墙，axis 2 -> +z 墙，axis 1 -> 地面（竖直方向的灯）
 vec3 shade_wall(int axis, vec3 p) {
     ivec3 n3 = ivec3(uGridRes);
-    ivec2 idx;
-    if (axis == 0) {
-        idx = ivec2(int(floor((p.y + 1.0) * 0.5 * uGridRes.y)),
-                    int(floor((p.z + 1.0) * 0.5 * uGridRes.z)));
-    } else if (axis == 1) {
-        idx = ivec2(int(floor((p.x + 1.0) * 0.5 * uGridRes.x)),
-                    int(floor((p.z + 1.0) * 0.5 * uGridRes.z)));
-    } else {
-        idx = ivec2(int(floor((p.x + 1.0) * 0.5 * uGridRes.x)),
-                    int(floor((p.y + 1.0) * 0.5 * uGridRes.y)));
-    }
-    idx = clamp(idx, ivec2(0), ivec2(n3.x - 1, n3.y - 1));
+    vec3 light_dir = (axis == 0) ? uLight0 : ((axis == 1) ? uLight1 : uLight2);
+    light_dir = normalize(light_dir);
 
-    bool shadowed = occluded_along(axis, idx, n3);
+    // 从墙面点朝光源方向做一次遍历；起点稍微离开墙面避免自遮挡
+    bool shadowed = occluded(p + light_dir * 0.002, light_dir, n3);
 
     // 墙面/地面的微弱纵向明暗，给房间一点体积感
     float ambient = 0.26 + 0.14 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0);
@@ -194,6 +175,41 @@ vec3 safe_div(vec3 a, vec3 b) {
         abs(b.x) < 1e-9 ? 1e30 : a.x / b.x,
         abs(b.y) < 1e-9 ? 1e30 : a.y / b.y,
         abs(b.z) < 1e-9 ? 1e30 : a.z / b.z);
+}
+
+// 沿任意方向做体素遍历，判断该点是否被挡住（用于可拖拽的灯）
+bool occluded(vec3 ro, vec3 rd, ivec3 n) {
+    vec3 inv = safe_div(vec3(1.0), rd);
+    vec3 ta = (-1.0 - ro) * inv;
+    vec3 tb = (1.0 - ro) * inv;
+    float tEnter = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
+    float tExit = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+    if (tExit <= max(tEnter, 0.0)) return false;
+    tEnter = max(tEnter, 0.0);
+
+    vec3 p = (ro + rd * tEnter + 1.0) * 0.5;
+    vec3 d01 = rd * 0.5;
+    ivec3 cell = clamp(ivec3(floor(p * uGridRes)), ivec3(0), n - 1);
+    ivec3 stp = ivec3(sign(d01));
+    vec3 tDelta = safe_div(vec3(1.0) / uGridRes, abs(d01));
+    vec3 nextB = (vec3(cell) + max(vec3(stp), vec3(0.0))) / uGridRes;
+    vec3 tMax = safe_div(nextB - p, d01);
+
+    for (int i = 0; i < 768; ++i) {
+        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, n))) return false;
+        if (texelFetch(uVoxels, cell, 0).r > 0.5) return true;
+        if (tMax.x < tMax.y && tMax.x < tMax.z) {
+            cell.x += stp.x;
+            tMax.x += tDelta.x;
+        } else if (tMax.y < tMax.z) {
+            cell.y += stp.y;
+            tMax.y += tDelta.y;
+        } else {
+            cell.z += stp.z;
+            tMax.z += tDelta.z;
+        }
+    }
+    return false;
 }
 
 
@@ -381,6 +397,7 @@ uniform sampler3D uVoxels;
 uniform vec3  uGridRes;
 uniform vec2  uRes;
 uniform int   uAxis;   // 0 = X, 1 = Y, 2 = Z
+uniform int   uBinary; // 1 = 纯黑白（对拍用），0 = 按墙面配色（显示用）
 
 void main() {
     // 与 CPU 投影器完全一致的采样：像素中心 -> [0,1] -> 体素索引
@@ -417,6 +434,11 @@ void main() {
     }
 
     FragColor = shadowed ? vec4(1.0, 1.0, 1.0, 1.0) : vec4(0.0, 0.0, 0.0, 1.0);
+    if (uBinary == 0) {
+        // 显示用：亮 = 墙面被照到，暗 = 影子
+        FragColor = shadowed ? vec4(0.16, 0.155, 0.15, 1.0)
+                             : vec4(0.86, 0.84, 0.80, 1.0) * 0.55;
+    }
 }
 )";
 
@@ -435,7 +457,13 @@ bool VoxelRenderer::init_shadow_pass(std::string* error) {
     return shadow_program_.build(kVertexShader, kShadowShader, error);
 }
 
-void VoxelRenderer::render_shadow(int axis, int width, int height) {
+void VoxelRenderer::set_light_tilt(int index, float t1, float t2) {
+    if (index < 0 || index > 2) return;
+    light_tilt_[index][0] = t1;
+    light_tilt_[index][1] = t2;
+}
+
+void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary) {
     if (!ready() || shadow_program_.id() == 0 || width <= 0 || height <= 0) return;
 
     shadow_program_.use();
@@ -447,6 +475,7 @@ void VoxelRenderer::render_shadow(int axis, int width, int height) {
     glUniform2f(shadow_program_.uniform("uRes"), static_cast<float>(width),
                 static_cast<float>(height));
     glUniform1i(shadow_program_.uniform("uAxis"), axis);
+    glUniform1i(shadow_program_.uniform("uBinary"), binary ? 1 : 0);
 
     triangle_.draw();
 }
@@ -575,6 +604,26 @@ void VoxelRenderer::render(const CameraParams& camera, int width, int height, in
     glUniform1i(program_.uniform("uShadeMode"), shade_mode);
     glUniform1i(program_.uniform("uShowRoom"), show_room ? 1 : 0);
     glUniform1f(program_.uniform("uRoomHalf"), room_half);
+
+    // 三盏灯的方向（从墙指向光源）。默认严格轴向，与求解器的正交投影一致；
+    // 拖灯时加入横向分量，影子随之连续变形。
+    const float defaults[3][3] = {{-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f}};
+    for (int k = 0; k < 3; ++k) {
+        float dir[3];
+        for (int c = 0; c < 3; ++c) dir[c] = defaults[k][c];
+        // 两个切向：把灯往垂直于基准方向的两个平面内偏转
+        const int axis_k = k;
+        const int t1 = (axis_k + 1) % 3;
+        const int t2 = (axis_k + 2) % 3;
+        dir[t1] += light_tilt_[k][0];
+        dir[t2] += light_tilt_[k][1];
+        const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        if (len > 1e-6f) {
+            for (float& v : dir) v /= len;
+        }
+        const char* names[3] = {"uLight0", "uLight1", "uLight2"};
+        glUniform3f(program_.uniform(names[k]), dir[0], dir[1], dir[2]);
+    }
 
     glUniform3f(program_.uniform("uGridRes"), static_cast<float>(grid_res_[0]),
                 static_cast<float>(grid_res_[1]), static_cast<float>(grid_res_[2]));
