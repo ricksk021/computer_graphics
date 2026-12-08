@@ -138,6 +138,20 @@ bool draw_ui(UiState& state, unsigned int pip_texture, int pip_thumb, int screen
             ImGui::TextDisabled("样本 0 = 关闭");
         }
 
+        if (ImGui::CollapsingHeader("冲突分析", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (!state.has_conflict) {
+                ImGui::TextDisabled("未加载目标图（用 --conflict <tgt>）");
+            } else {
+                changed |= ImGui::Checkbox("在墙面上标出冲突", &state.show_conflict);
+                ImGui::Text("该亮却暗 %d 像素", state.conflict_missing);
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.3f, 1.0f), "红");
+                ImGui::Text("该暗却亮 %d 像素", state.conflict_extra);
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.4f, 0.55f, 0.95f, 1.0f), "蓝");
+            }
+        }
+
         if (ImGui::CollapsingHeader("渐进累积", ImGuiTreeNodeFlags_DefaultOpen)) {
             changed |= ImGui::Checkbox("静止时累积抗锯齿", &state.accumulate);
             if (state.accumulate) {

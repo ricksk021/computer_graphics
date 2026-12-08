@@ -797,12 +797,78 @@ int cmd_gen_solid(int argc, char** argv) {
     return 0;
 }
 
+// 故意构造一组**不可满足**的目标图，用于 S4.4 冲突分析的自检。
+//
+// 为什么不可满足：
+//   X 面要求"每个像素都有影子"，即雕塑必须覆盖全部 (y,z) —— 至少存在一个体素；
+//   Y 面（地面）要求"每个像素都没有影子"，即对所有 (x,z) 都不能有体素。
+//   任一 voxel 的位置必然同时落在某个 (y,z) 和某个 (x,z) 上，
+//   所以"有一个体素" 与 "任何 (x,z) 都不能有体素" 直接矛盾。
+int cmd_gen_unsat(int argc, char** argv) {
+    int res = 32;
+    int size = 64;
+    std::string out_dir = "runs/unsat";
+    std::string value;
+
+    // 注意从 i = 1 开始：argv[0] 是子命令名 "gen-unsat" 本身
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (!take_value(argc, argv, i, arg.c_str(), value)) return 2;
+        if (arg == "--res") {
+            if (!parse_int(value, res) || res < 8 || res > 256) {
+                std::fprintf(stderr, "错误: --res 取值非法\n");
+                return 2;
+            }
+        } else if (arg == "--size") {
+            if (!parse_int(value, size) || size < 16 || size > 512) {
+                std::fprintf(stderr, "错误: --size 取值非法\n");
+                return 2;
+            }
+        } else if (arg == "--out") {
+            out_dir = value;
+        } else {
+            std::fprintf(stderr, "错误: 未知参数 %s\n", arg.c_str());
+            return 2;
+        }
+    }
+
+    shadow::TargetSet targets;
+    // X 面全白（处处要影子）；Y / Z 面全黑（处处不要影子）
+    if (!targets.add(shadow::Image(size, size, 1, 255)) ||
+        !targets.add(shadow::Image(size, size, 1, 0)) ||
+        !targets.add(shadow::Image(size, size, 1, 0))) {
+        std::fprintf(stderr, "错误: 构造目标图失败\n");
+        return 1;
+    }
+
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+    if (ec && !fs::exists(out_dir)) {
+        std::fprintf(stderr, "错误: 无法创建输出目录 %s\n", out_dir.c_str());
+        return 1;
+    }
+
+    const std::string tgt_path = (fs::path(out_dir) / "unsat.tgt").string();
+    const shadow::io::Result saved = shadow::io::save_tgt(tgt_path, targets);
+    if (!saved.ok()) {
+        std::fprintf(stderr, "保存目标图失败: %s\n", saved.message.c_str());
+        return 1;
+    }
+
+    std::printf("已写出不可满足的目标图: %s（%d³，%dx%d）\n", tgt_path.c_str(), res, size, size);
+    std::printf("  X 面：全白（处处要影子）\n");
+    std::printf("  Y 面 / Z 面：全黑（处处不要影子）\n");
+    std::printf("这两条要求互相矛盾，所以冲突必然存在——正好用来验冲突分析。\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {    if (argc >= 2) {
         const std::string cmd = argv[1];
         if (cmd == "gen-targets") return cmd_gen_targets(argc - 1, argv + 1);
         if (cmd == "gen-solid") return cmd_gen_solid(argc - 1, argv + 1);
+        if (cmd == "gen-unsat") return cmd_gen_unsat(argc - 1, argv + 1);
         if (cmd == "solve") return cmd_solve(argc - 1, argv + 1);
         if (cmd == "-h" || cmd == "--help") {
             print_usage();

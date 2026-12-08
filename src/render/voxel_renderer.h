@@ -51,6 +51,13 @@ public:
     // 三盏灯的强度（0..1）。演示时逐个点亮：灯关着时墙面只剩环境光、影子不可见。
     void set_light_power(float x, float y, float z);
 
+    // 冲突分析（S4.4）：atlas 是三张视图横向拼接的图，宽 3*w、高 h，
+    // 像素值 0 = 正确，1 = 该暗却亮（多余影子），2 = 该亮却暗（缺失影子）。
+    // 打开后墙面会按冲突类型染成蓝/红。
+    void set_conflict_map(const std::vector<uint8_t>& atlas, int w, int h);
+    void set_show_conflict(bool on) { show_conflict_ = on; }
+    bool has_conflict_map() const { return conflict_texture_ != 0; }
+
     // 正交影子图：渲染"视图 axis 上的影子"到当前帧缓冲（不经过相机）。
     // 像素 (i,j) 与 CPU 投影器的采样规则严格一致：像素中心映射回体素索引后沿轴查找。
     // 这是 S2.4 交叉验证的核心——GPU 结果必须与 CPU 求解器的三视图逐像素相同。
@@ -94,6 +101,11 @@ private:
     int ao_samples_ = 8;     // 默认开 AO
 
     float light_power_[3] = {1.0f, 1.0f, 1.0f};
+
+    unsigned int conflict_texture_ = 0;
+    int conflict_w_ = 0;
+    int conflict_h_ = 0;
+    bool show_conflict_ = false;
 };
 
 }  // namespace shadow

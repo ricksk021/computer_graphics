@@ -20,6 +20,7 @@
 #include "render/pip.h"
 #include "render/post_process.h"
 #include "render/voxel_renderer.h"
+#include "solver/conflict.h"
 #include "solver/projector.h"
 #include "solver/trace.h"
 
@@ -483,6 +484,10 @@ int main(int argc, char** argv) {
     int accum_samples = 1;
     float replay_progress_initial = 1.0f;
     bool replay_play_initial = false;
+    std::string conflict_path;
+    bool verify_conflict = false;
+    bool show_conflict_initial = false;
+    std::string expect_mode;
     std::string trace_path;
     bool demo_mode = false;
     double demo_seconds = 8.0;
@@ -601,6 +606,34 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-accum") {
             verify_accum = true;
+            continue;
+        }
+        if (arg == "--conflict") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --conflict 缺少目标图文件\n");
+                return 2;
+            }
+            conflict_path = argv[++i];
+            continue;
+        }
+        if (arg == "--verify-conflict") {
+            verify_conflict = true;
+            continue;
+        }
+        if (arg == "--show-conflict") {
+            show_conflict_initial = true;
+            continue;
+        }
+        if (arg == "--expect") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "错误: --expect 缺少取值（sat / unsat）\n");
+                return 2;
+            }
+            expect_mode = argv[++i];
+            if (expect_mode != "sat" && expect_mode != "unsat") {
+                std::fprintf(stderr, "错误: --expect 只能是 sat 或 unsat\n");
+                return 2;
+            }
             continue;
         }
         if (arg == "--replay-progress") {
@@ -1019,6 +1052,92 @@ int main(int argc, char** argv) {
 
         fbo.destroy();
         marker_renderer.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
+    }
+
+    // ---- 冲突分析（S4.4）----
+    shadow::ConflictStats conflict_stats;
+    std::vector<uint8_t> conflict_atlas;
+    bool conflict_loaded = false;
+    if (!conflict_path.empty()) {
+        shadow::TargetSet ctg;
+        const shadow::io::Result r = shadow::io::load_tgt(conflict_path, ctg);
+        if (!r.ok()) {
+            std::fprintf(stderr, "读取冲突分析用的目标图失败: %s\n", r.message.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+        conflict_atlas = shadow::build_conflict_atlas(grid, ctg, &conflict_stats);
+        if (conflict_atlas.empty()) {
+            std::fprintf(stderr, "冲突图生成失败（目标图尺寸与网格不匹配？）\n");
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+        renderer.set_conflict_map(conflict_atlas, ctg.width(), ctg.height());
+        conflict_loaded = true;
+        std::printf("冲突分析: %s\n", conflict_path.c_str());
+        for (int k = 0; k < 3; ++k) {
+            const char* names[3] = {"X 面", "Y 面", "Z 面"};
+            std::printf("  %s：一致 %6zu，该亮却暗 %5zu，该暗却亮 %5zu\n", names[k],
+                        conflict_stats.correct[k], conflict_stats.missing[k],
+                        conflict_stats.extra[k]);
+        }
+        std::printf("  合计冲突 %zu 像素（该亮却暗 %zu + 该暗却亮 %zu）\n",
+                    conflict_stats.total_conflict(), conflict_stats.total_missing(),
+                    conflict_stats.total_extra());
+    }
+
+    // ---- 冲突分析自检 ----
+    // 判据：给一组**故意不可满足**的目标（X 面全要影子 + Y 面全不要影子），
+    // 两类冲突必须**同时出现**且方向正确；给可满足的目标时冲突应接近 0。
+    if (verify_conflict) {
+        std::printf("\n===== 冲突分析自检 =====\n");
+        if (!conflict_loaded) {
+            std::fprintf(stderr, "错误: --verify-conflict 需要 --conflict 指定目标图\n");
+            renderer.destroy();
+            app.shutdown();
+            return 2;
+        }
+
+        const size_t missing = conflict_stats.total_missing();
+        const size_t extra = conflict_stats.total_extra();
+        const size_t total =
+            missing + extra + conflict_stats.correct[0] + conflict_stats.correct[1] +
+            conflict_stats.correct[2];
+        const double ratio = total > 0 ? 100.0 * static_cast<double>(missing + extra) /
+                                             static_cast<double>(total)
+                                       : 0.0;
+
+        // X 面全要影子、Y 面全不要影子：X 面只可能"该亮却暗"，Y 面只可能"该暗却亮"
+        std::printf("\n  冲突像素占比 %.3f%%（%zu / %zu）\n", ratio, missing + extra, total);
+
+        bool passed = false;
+        if (expect_mode == "unsat") {
+            // 不可满足：X 面必须出现"该亮却暗"（补不出影子），Y 面必须出现"该暗却亮"
+            const bool x_missing = conflict_stats.missing[0] > 0;
+            const bool y_extra = conflict_stats.extra[1] > 0;
+            std::printf("  X 面「该亮却暗」%zu 像素  %s\n", conflict_stats.missing[0],
+                        x_missing ? "✓" : "✗");
+            std::printf("  Y 面「该暗却亮」%zu 像素  %s\n", conflict_stats.extra[1],
+                        y_extra ? "✓" : "✗");
+            passed = x_missing && y_extra;
+            std::printf("\n  判据：不可满足的目标必须两类冲突同时出现\n");
+        } else if (expect_mode == "sat") {
+            // 可满足：冲突应很小（求解器本身有残差，给 2% 余量）
+            passed = ratio < 2.0;
+            std::printf("  判据：可满足的目标冲突应 < 2%%\n");
+        } else {
+            std::fprintf(stderr, "错误: --verify-conflict 需要 --expect sat 或 unsat\n");
+            renderer.destroy();
+            app.shutdown();
+            return 2;
+        }
+
+        std::printf("%s\n", passed ? "冲突分析自检通过" : "冲突分析自检未通过");
         renderer.destroy();
         app.shutdown();
         return passed ? 0 : 1;
@@ -2010,6 +2129,12 @@ int main(int argc, char** argv) {
     interaction.ui.trace_flips = static_cast<int>(replay_trace.size());
     interaction.ui.replay_progress = replay_progress_initial;
     interaction.ui.replay_playing = replay_play_initial;
+    interaction.ui.has_conflict = conflict_loaded;
+    interaction.ui.show_conflict = show_conflict_initial;
+    interaction.ui.conflict_missing = static_cast<int>(conflict_stats.total_missing());
+    interaction.ui.conflict_extra = static_cast<int>(conflict_stats.total_extra());
+    // 即使不开 UI（--no-ui）也要能显示冲突染色
+    if (conflict_loaded && show_conflict_initial) renderer.set_show_conflict(true);
     if (cli_light_set) {
         interaction.ui.light_tilt[cli_light_index][0] = cli_light_tilt[0];
         interaction.ui.light_tilt[cli_light_index][1] = cli_light_tilt[1];
@@ -2210,6 +2335,7 @@ int main(int argc, char** argv) {
             post_settings.exposure = interaction.ui.exposure;
             post_settings.bloom_strength = interaction.ui.bloom;
             post_settings.vignette = interaction.ui.vignette;
+            renderer.set_show_conflict(interaction.ui.show_conflict && conflict_loaded);
         }
 
         if (demo_mode) {

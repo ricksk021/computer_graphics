@@ -152,6 +152,8 @@ uniform float uLightRadius;  // 光源圆盘半径
 uniform int   uAoSamples;    // AO 采样数；<= 0 表示关闭
 uniform float uAoRadius;     // AO 短射线长度
 uniform vec3  uLightPower;   // 三盏灯的强度（0..1），演示时逐个点亮
+uniform sampler2D uConflict;  // 冲突图：三视图横向拼接，0=正确 1=该暗却亮 2=该亮却暗
+uniform int   uShowConflict;  // 1 = 打开冲突染色
 
 // 前向声明：定义在 safe_div 之后（GLSL 330 支持函数原型）
 bool occluded(vec3 ro, vec3 rd, ivec3 n, float max_t);
@@ -233,8 +235,36 @@ vec3 shade_wall(int axis, vec3 p) {
     // 墙面/地面的微弱纵向明暗，给房间一点体积感
     float ambient = 0.26 + 0.14 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 base = (axis == 1) ? vec3(0.72, 0.70, 0.66) : vec3(0.86, 0.84, 0.80);
+    vec3 color = base * (ambient * 0.42 + power * lit * (ambient * 0.58 + 0.55));
 
-    return base * (ambient * 0.42 + power * lit * (ambient * 0.58 + 0.55));
+    // 冲突分析：把墙面点映射回该视图的目标图像像素，按冲突类型染色。
+    // 映射约定与投影器一致：X 视图 u<-y v<-z；Y 视图 u<-x v<-z；Z 视图 u<-x v<-y。
+    if (uShowConflict == 1) {
+        vec2 uv;
+        if (axis == 0) {
+            uv = vec2(p.y, p.z) * 0.5 + 0.5;
+        } else if (axis == 1) {
+            uv = vec2(p.x, p.z) * 0.5 + 0.5;
+        } else {
+            uv = vec2(p.x, p.y) * 0.5 + 0.5;
+        }
+        // 三张视图横向拼在一张纹理里
+        // 图集里存的是字节值 0/1/2，采样后会被归一化成 0..1，
+        // 所以必须乘回 255 才能和阈值比较（否则 1/255 永远小于 0.5）。
+        // 用 textureLod 而不是 texture：这个函数里有多处提前 return，
+        // 采样点处在发散控制流中，texture() 依赖的隐式导数是未定义的。
+        float code = textureLod(uConflict, vec2((float(axis) + clamp(uv.x, 0.0, 1.0)) / 3.0,
+                                                clamp(uv.y, 0.0, 1.0)), 0.0).r * 255.0;
+        if (code > 0.5 && code < 1.5) {
+            // 该暗却亮：多出来的影子
+            color = mix(color, vec3(0.15, 0.35, 0.95), 0.75);
+        } else if (code >= 1.5) {
+            // 该亮却暗：缺失的影子
+            color = mix(color, vec3(0.95, 0.18, 0.15), 0.75);
+        }
+    }
+
+    return color;
 }
 
 // 除零保护：分量为 0 时返回一个极大的值，保证该轴永远不会被选中
@@ -626,6 +656,23 @@ void VoxelRenderer::set_light_power(float x, float y, float z) {
     light_power_[2] = z;
 }
 
+void VoxelRenderer::set_conflict_map(const std::vector<uint8_t>& atlas, int w, int h) {
+    if (w <= 0 || h <= 0 || atlas.size() < static_cast<size_t>(w) * 3 * h) return;
+    if (conflict_texture_ == 0) {
+        glGenTextures(1, &conflict_texture_);
+    }
+    glBindTexture(GL_TEXTURE_2D, conflict_texture_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w * 3, h, 0, GL_RED, GL_UNSIGNED_BYTE, atlas.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    conflict_w_ = w;
+    conflict_h_ = h;
+}
+
 void VoxelRenderer::render_shadow(int axis, int width, int height, bool binary,
                                   const float* direction, int origin_x, int origin_y) {
     if (!ready() || shadow_program_.id() == 0 || width <= 0 || height <= 0) return;
@@ -660,6 +707,10 @@ void VoxelRenderer::destroy() {
     if (texture_ != 0) {
         glDeleteTextures(1, &texture_);
         texture_ = 0;
+    }
+    if (conflict_texture_ != 0) {
+        glDeleteTextures(1, &conflict_texture_);
+        conflict_texture_ = 0;
     }
     if (density_texture_ != 0) {
         glDeleteTextures(1, &density_texture_);
@@ -783,6 +834,17 @@ void VoxelRenderer::render(const CameraParams& camera, int width, int height, in
     glUniform1f(program_.uniform("uAoRadius"), ao_radius_);
     glUniform3f(program_.uniform("uLightPower"), light_power_[0], light_power_[1],
                 light_power_[2]);
+
+    // 冲突图绑到 3 号纹理单元。
+    // 单元分配：0 = 体素(3D)，1 = 密度(3D)，2 = 法线(3D)，3 = 冲突图(2D)。
+    // 同一个单元上**不能**出现两种采样器类型——sampler3D 与 sampler2D 撞车会在
+    // draw 时报 GL_INVALID_OPERATION(0x502)，表现为整个画面全黑。
+    glUniform1i(program_.uniform("uShowConflict"),
+                (show_conflict_ && conflict_texture_ != 0) ? 1 : 0);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, conflict_texture_);
+    glUniform1i(program_.uniform("uConflict"), 3);
+    glActiveTexture(GL_TEXTURE0);
 
     // 三盏灯的方向（从墙指向光源）。默认严格轴向，与求解器的正交投影一致；
     // 拖灯时加入横向分量，影子随之连续变形。

@@ -45,6 +45,12 @@ struct UiState {
     bool accumulate = true;
     int accum_now = 0;  // 当前已累积的样本数（主程序每帧写入，仅供显示）
 
+    // 冲突分析（S4.4）
+    bool show_conflict = false;
+    bool has_conflict = false;
+    int conflict_missing = 0;  // 该亮却暗（红）
+    int conflict_extra = 0;    // 该暗却亮（蓝）
+
     // 优化过程回放（S4.2）。has_trace 由主程序在加载日志后置位。
     bool has_trace = false;
     int trace_flips = 0;
