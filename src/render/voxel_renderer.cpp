@@ -2,10 +2,119 @@
 
 #include <GL/glew.h>
 
+#include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace shadow {
 namespace {
+
+// 可分离盒式模糊，重复几次近似高斯。
+// 只用于求法线的密度场——DDA 的命中判定仍用精确的 0/1 占据场。
+std::vector<uint8_t> blur_density(const VoxelGrid& grid, int radius, int passes) {
+    const int nx = grid.nx();
+    const int ny = grid.ny();
+    const int nz = grid.nz();
+    const size_t total = static_cast<size_t>(nx) * ny * nz;
+
+    std::vector<float> a(total, 0.0f);
+    std::vector<float> b(total, 0.0f);
+    for (size_t i = 0; i < total; ++i) {
+        a[i] = grid.data()[i] != 0 ? 1.0f : 0.0f;
+    }
+
+    auto index = [&](int x, int y, int z) {
+        return (static_cast<size_t>(z) * ny + static_cast<size_t>(y)) * nx + static_cast<size_t>(x);
+    };
+    auto clamp_i = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+
+    for (int pass = 0; pass < passes; ++pass) {
+        // X 方向
+        for (int z = 0; z < nz; ++z) {
+            for (int y = 0; y < ny; ++y) {
+                for (int x = 0; x < nx; ++x) {
+                    float sum = 0.0f;
+                    for (int d = -radius; d <= radius; ++d) {
+                        sum += a[index(clamp_i(x + d, 0, nx - 1), y, z)];
+                    }
+                    b[index(x, y, z)] = sum / static_cast<float>(2 * radius + 1);
+                }
+            }
+        }
+        // Y 方向
+        for (int z = 0; z < nz; ++z) {
+            for (int y = 0; y < ny; ++y) {
+                for (int x = 0; x < nx; ++x) {
+                    float sum = 0.0f;
+                    for (int d = -radius; d <= radius; ++d) {
+                        sum += b[index(x, clamp_i(y + d, 0, ny - 1), z)];
+                    }
+                    a[index(x, y, z)] = sum / static_cast<float>(2 * radius + 1);
+                }
+            }
+        }
+        // Z 方向
+        for (int z = 0; z < nz; ++z) {
+            for (int y = 0; y < ny; ++y) {
+                for (int x = 0; x < nx; ++x) {
+                    float sum = 0.0f;
+                    for (int d = -radius; d <= radius; ++d) {
+                        sum += a[index(x, y, clamp_i(z + d, 0, nz - 1))];
+                    }
+                    b[index(x, y, z)] = sum / static_cast<float>(2 * radius + 1);
+                }
+            }
+        }
+        std::swap(a, b);
+    }
+
+    std::vector<uint8_t> out(total, 0);
+    for (size_t i = 0; i < total; ++i) {
+        const float v = a[i] * 255.0f;
+        out[i] = static_cast<uint8_t>(v < 0.0f ? 0.0f : (v > 255.0f ? 255.0f : v));
+    }
+    return out;
+}
+
+
+// 在 CPU 上由平滑密度场计算每体素的法线（中心差分 + 归一化，编码成 0.5 + 0.5*n）。
+std::vector<uint8_t> compute_normals(const std::vector<uint8_t>& density, int nx, int ny, int nz) {
+    std::vector<uint8_t> out(static_cast<size_t>(nx) * ny * nz * 3, 128);
+
+    auto at = [&](int x, int y, int z) -> float {
+        const int cx = x < 0 ? 0 : (x >= nx ? nx - 1 : x);
+        const int cy = y < 0 ? 0 : (y >= ny ? ny - 1 : y);
+        const int cz = z < 0 ? 0 : (z >= nz ? nz - 1 : z);
+        const size_t i =
+            (static_cast<size_t>(cz) * ny + static_cast<size_t>(cy)) * nx + static_cast<size_t>(cx);
+        return static_cast<float>(density[i]) * (1.0f / 255.0f);
+    };
+
+    for (int z = 0; z < nz; ++z) {
+        for (int y = 0; y < ny; ++y) {
+            for (int x = 0; x < nx; ++x) {
+                // 密度内部为 1、外部为 0，梯度指向内侧，所以法线取负梯度
+                const float gx = at(x - 1, y, z) - at(x + 1, y, z);
+                const float gy = at(x, y - 1, z) - at(x, y + 1, z);
+                const float gz = at(x, y, z - 1) - at(x, y, z + 1);
+                const float len = std::sqrt(gx * gx + gy * gy + gz * gz);
+
+                float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f;
+                if (len > 1e-6f) {
+                    n0 = gx / len;
+                    n1 = gy / len;
+                    n2 = gz / len;
+                }
+
+                const size_t i = (static_cast<size_t>(z) * ny + static_cast<size_t>(y)) * nx + x;
+                out[i * 3 + 0] = static_cast<uint8_t>((n0 * 0.5f + 0.5f) * 255.0f + 0.5f);
+                out[i * 3 + 1] = static_cast<uint8_t>((n1 * 0.5f + 0.5f) * 255.0f + 0.5f);
+                out[i * 3 + 2] = static_cast<uint8_t>((n2 * 0.5f + 0.5f) * 255.0f + 0.5f);
+            }
+        }
+    }
+    return out;
+}
 
 constexpr const char* kVertexShader = R"(#version 330 core
 layout(location = 0) in vec2 aPos;
@@ -21,6 +130,8 @@ constexpr const char* kFragmentShader = R"(#version 330 core
 out vec4 FragColor;
 
 uniform sampler3D uVoxels;
+uniform sampler3D uDensity;
+uniform sampler3D uNormals;
 uniform vec3  uGridRes;
 uniform vec2  uRes;
 uniform vec3  uCamPos;
@@ -29,6 +140,7 @@ uniform vec3  uCamRight;
 uniform vec3  uCamUp;
 uniform float uTanHalfFov;
 uniform float uAspect;
+uniform int   uShadeMode;   // 0 = 光照，1 = 纯色，2 = 法线可视化，3 = 梯度模长
 
 // 除零保护：分量为 0 时返回一个极大的值，保证该轴永远不会被选中
 vec3 safe_div(vec3 a, vec3 b) {
@@ -37,6 +149,7 @@ vec3 safe_div(vec3 a, vec3 b) {
         abs(b.y) < 1e-9 ? 1e30 : a.y / b.y,
         abs(b.z) < 1e-9 ? 1e30 : a.z / b.z);
 }
+
 
 void main() {
     vec2 ndc = (gl_FragCoord.xy / uRes) * 2.0 - 1.0;
@@ -71,23 +184,30 @@ void main() {
     ivec3 cell = clamp(ivec3(floor(p * uGridRes)), ivec3(0), N - 1);
 
     ivec3 stp = ivec3(sign(dir01));
-    vec3 tDelta = safe_div(vec3(1.0), abs(dir01));
+    // 坐标空间是 [0,1]，跨一个体素的距离是 1/N，因此相邻边界的时间差是 (1/N)/|dir01|。
+    // 注意这里必须带 1/N：漏掉它会让 tMax 每次跳 N 个体素的距离，
+    // 虽然格子仍然逐格前进（命中判定不受影响），但累计出的 tHit 会完全错误。
+    vec3 tDelta = safe_div(vec3(1.0) / uGridRes, abs(dir01));
     vec3 nextBoundary = (vec3(cell) + max(vec3(stp), vec3(0.0))) / uGridRes;
     vec3 tMax = safe_div(nextBoundary - p, dir01);
 
     bool hit = false;
+    float tHit = tEnter;
     const int MAX_STEPS = 768;  // 覆盖到 256³ 网格的对角线
     for (int i = 0; i < MAX_STEPS; ++i) {
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, N))) break;
         if (texelFetch(uVoxels, cell, 0).r > 0.5) { hit = true; break; }
 
         if (tMax.x < tMax.y && tMax.x < tMax.z) {
+            tHit = tMax.x;
             cell.x += stp.x;
             tMax.x += tDelta.x;
         } else if (tMax.y < tMax.z) {
+            tHit = tMax.y;
             cell.y += stp.y;
             tMax.y += tDelta.y;
         } else {
+            tHit = tMax.z;
             cell.z += stp.z;
             tMax.z += tDelta.z;
         }
@@ -98,9 +218,70 @@ void main() {
         return;
     }
 
-    // S2.2 阶段只做深度色调，法线与光照在 S2.3 接入
-    float tint = 0.78 + 0.22 * exp(-tEnter * 0.35);
-    FragColor = vec4(vec3(0.95, 0.72, 0.45) * tint, 1.0);
+    if (uShadeMode == 1) {
+        // 几何对拍专用：与 S2.2 完全一致的纯色，保证命中判定阈值仍然有效
+        float tint = 0.78 + 0.22 * exp(-tEnter * 0.35);
+        FragColor = vec4(vec3(0.95, 0.72, 0.45) * tint, 1.0);
+        return;
+    }
+
+    // ---- 表面点 ----
+    // 注意：循环里累计的 tHit 是**相对进入点**的偏移量（tMax 由进入点起算），
+    // 绝对时间要加上 tEnter。漏掉 tEnter 会把采样点推到盒子外面去。
+    float tAbs = tEnter + tHit;
+    vec3 surf01 = ((ro + rd * tAbs) + 1.0) * 0.5;
+
+    // 沿射线二分求"平滑密度 = 0.5"的等值面：落在等值面上采法线既平滑又准确
+    float voxel_t = 2.0 / uGridRes.x;  // 一个体素对应的世界 t
+    float tLo = tAbs - 2.0 * voxel_t;  // 外面
+    float tHi = tAbs + 1.0 * voxel_t;  // 里面
+    for (int i = 0; i < 8; ++i) {
+        float tMid = 0.5 * (tLo + tHi);
+        vec3 q01 = ((ro + rd * tMid) + 1.0) * 0.5;
+        if (texture(uDensity, q01).r < 0.5) {
+            tLo = tMid;
+        } else {
+            tHi = tMid;
+        }
+    }
+    surf01 = ((ro + rd * (0.5 * (tLo + tHi))) + 1.0) * 0.5;
+
+    // 法线从预计算的法线纹理里取，用 LINEAR 采样：
+    // 相邻体素的法线在纹理里被插值，表面上的法线因而随像素连续变化，
+    // 球面明暗不会出现按体素分块的台阶。
+    vec3 normal = texture(uNormals, surf01).rgb * 2.0 - 1.0;
+    if (length(normal) < 1e-4) {
+        normal = -rd;  // 退化时退回朝相机的方向
+    } else {
+        normal = normalize(normal);
+    }
+
+    if (uShadeMode == 2) {
+        // 诊断：把法线画成颜色
+        FragColor = vec4(normal * 0.5 + 0.5, 1.0);
+        return;
+    }
+    if (uShadeMode == 3) {
+        // 诊断：把表面点画成颜色（应随像素连续变化）
+        FragColor = vec4(surf01, 1.0);
+        return;
+    }
+
+    vec3 view_dir = -rd;  // 表面指向相机
+    float ndv = clamp(dot(normal, view_dir), 0.0, 1.0);
+
+    // 头灯：光源与相机同向，因此"法线朝向相机时最亮"这条性质可以直接验证
+    float ndl = ndv;
+    float ambient = 0.14;
+    float rim = pow(1.0 - ndv, 3.0);
+
+    vec3 albedo = vec3(0.92, 0.74, 0.52);
+    vec3 color = albedo * (ambient + 0.9 * ndl) + vec3(0.30, 0.36, 0.55) * rim * 0.55;
+
+    // 轻微距离衰减，让前后层次分得开
+    color *= 0.88 + 0.12 * exp(-tAbs * 0.25);
+
+    FragColor = vec4(color, 1.0);
 }
 )";
 
@@ -120,6 +301,14 @@ void VoxelRenderer::destroy() {
     if (texture_ != 0) {
         glDeleteTextures(1, &texture_);
         texture_ = 0;
+    }
+    if (density_texture_ != 0) {
+        glDeleteTextures(1, &density_texture_);
+        density_texture_ = 0;
+    }
+    if (normal_texture_ != 0) {
+        glDeleteTextures(1, &normal_texture_);
+        normal_texture_ = 0;
     }
     grid_res_[0] = grid_res_[1] = grid_res_[2] = 0;
 }
@@ -146,9 +335,10 @@ bool VoxelRenderer::set_grid(const VoxelGrid& grid, std::string* error) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, grid.nx(), grid.ny(), grid.nz(), 0, GL_RED,
                  GL_UNSIGNED_BYTE, grid.data());
-    // 体素要显示为硬边方块，必须用最近邻采样
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    // 用 LINEAR 采样：DDA 走 texelFetch 读精确体素（不受过滤影响），
+    // 而法线用 texture() 取三线性插值后的密度求梯度，球面明暗才连续。
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
@@ -159,13 +349,54 @@ bool VoxelRenderer::set_grid(const VoxelGrid& grid, std::string* error) {
         return false;
     }
 
+    // ---- 预平滑密度场（供法线使用）----
+    // 半径 2、两遍，约等于 σ≈2 体素的高斯，既能抹平阶梯又不至于把棱角糊掉
+    const std::vector<uint8_t> density = blur_density(grid, 2, 2);
+
+    if (density_texture_ == 0) {
+        glGenTextures(1, &density_texture_);
+        if (density_texture_ == 0) {
+            if (error) *error = "创建密度纹理失败";
+            return false;
+        }
+    }
+    glBindTexture(GL_TEXTURE_3D, density_texture_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, grid.nx(), grid.ny(), grid.nz(), 0, GL_RED,
+                 GL_UNSIGNED_BYTE, density.data());
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+
+    // 法线场：对模糊密度做中心差分后归一化，存成 RGB
+    const std::vector<uint8_t> normals = compute_normals(density, grid.nx(), grid.ny(), grid.nz());
+
+    if (normal_texture_ == 0) {
+        glGenTextures(1, &normal_texture_);
+        if (normal_texture_ == 0) {
+            if (error) *error = "创建法线纹理失败";
+            return false;
+        }
+    }
+    glBindTexture(GL_TEXTURE_3D, normal_texture_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB8, grid.nx(), grid.ny(), grid.nz(), 0, GL_RGB,
+                 GL_UNSIGNED_BYTE, normals.data());
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+
     grid_res_[0] = grid.nx();
     grid_res_[1] = grid.ny();
     grid_res_[2] = grid.nz();
     return true;
 }
 
-void VoxelRenderer::render(const CameraParams& camera, int width, int height) {
+void VoxelRenderer::render(const CameraParams& camera, int width, int height, int shade_mode) {
     if (!ready() || width <= 0 || height <= 0) return;
 
     program_.use();
@@ -173,6 +404,17 @@ void VoxelRenderer::render(const CameraParams& camera, int width, int height) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_3D, texture_);
     glUniform1i(program_.uniform("uVoxels"), 0);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_3D, density_texture_);
+    glUniform1i(program_.uniform("uDensity"), 1);
+
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_3D, normal_texture_);
+    glUniform1i(program_.uniform("uNormals"), 2);
+
+    glActiveTexture(GL_TEXTURE0);
+    glUniform1i(program_.uniform("uShadeMode"), shade_mode);
 
     glUniform3f(program_.uniform("uGridRes"), static_cast<float>(grid_res_[0]),
                 static_cast<float>(grid_res_[1]), static_cast<float>(grid_res_[2]));

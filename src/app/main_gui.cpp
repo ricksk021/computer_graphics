@@ -29,7 +29,8 @@ void print_usage() {
     std::printf("用法:\n");
     std::printf("  shadow_studio [选项]\n\n");
     std::printf("选项:\n");
-    std::printf("  --vox <文件>         载入体素模型；不给则自动生成一个解析球体\n");
+    std::printf("  --vox <文件>         载入体素模型；不给则用 --builtin 生成的解析形体\n");
+    std::printf("  --builtin <名称>     未给 --vox 时生成的形体：sphere（默认）/ cube\n");
     std::printf("  --azimuth <度>       相机方位角（默认 35）\n");
     std::printf("  --elevation <度>     相机仰角（默认 22）\n");
     std::printf("  --distance <值>      相机到原点距离（默认 3.2）\n");
@@ -83,6 +84,26 @@ shadow::VoxelGrid make_sphere(int n, float radius_ratio = 0.31f) {
                 if (dx * dx + dy * dy + dz * dz <= r2) {
                     grid.set(x, y, z, 255);
                 }
+            }
+        }
+    }
+    return grid;
+}
+
+// 轴对齐立方体：边长 0.9（世界坐标），用来验证棱边是否清晰
+shadow::VoxelGrid make_cube(int n) {
+    shadow::VoxelGrid grid(n, n, n, 1, 0);
+    const float center = (static_cast<float>(n) - 1.0f) * 0.5f;
+    const float half = static_cast<float>(n) * 0.225f;
+    for (int z = 0; z < n; ++z) {
+        const float dz = static_cast<float>(z) - center;
+        if (std::fabs(dz) > half) continue;
+        for (int y = 0; y < n; ++y) {
+            const float dy = static_cast<float>(y) - center;
+            if (std::fabs(dy) > half) continue;
+            for (int x = 0; x < n; ++x) {
+                const float dx = static_cast<float>(x) - center;
+                if (std::fabs(dx) <= half) grid.set(x, y, z, 255);
             }
         }
     }
@@ -178,11 +199,13 @@ int main(int argc, char** argv) {
     bool verify_mode = false;
     std::string screenshot_path;
     std::string vox_path;
+    std::string builtin = "sphere";
     float azimuth = 35.0f;
     float elevation = 22.0f;
     float distance = 3.2f;
     float fov = 45.0f;
     int verify_samples = 2048;
+    int shade_mode = 0;  // 0 = 光照，1 = 纯色，2 = 法线，3 = 梯度模长
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -202,13 +225,15 @@ int main(int argc, char** argv) {
             verify_mode = true;
             continue;
         }
-        if (arg == "--vox" || arg == "--screenshot") {
+        if (arg == "--vox" || arg == "--screenshot" || arg == "--builtin") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
                 return 2;
             }
             if (arg == "--vox") {
                 vox_path = argv[++i];
+            } else if (arg == "--builtin") {
+                builtin = argv[++i];
             } else {
                 screenshot_path = argv[++i];
                 // 截图模式下渲染两帧即可，否则会一直挂在交互循环里
@@ -233,7 +258,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (arg == "--width" || arg == "--height" || arg == "--frames" ||
-            arg == "--verify-samples") {
+            arg == "--verify-samples" || arg == "--debug-shade") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "错误: %s 缺少取值\n", arg.c_str());
                 return 2;
@@ -246,6 +271,7 @@ int main(int argc, char** argv) {
             if (arg == "--width") width = value;
             else if (arg == "--height") height = value;
             else if (arg == "--frames") frames = value;
+            else if (arg == "--debug-shade") shade_mode = value;
             else verify_samples = value;
             continue;
         }
@@ -281,7 +307,14 @@ int main(int argc, char** argv) {
             return 1;
         }
     } else {
-        grid = make_sphere(48);
+        if (builtin == "cube") {
+            grid = make_cube(48);
+        } else if (builtin == "sphere") {
+            grid = make_sphere(48);
+        } else {
+            std::fprintf(stderr, "错误: 未知形体 %s（可用 sphere / cube）\n", builtin.c_str());
+            return 2;
+        }
     }
 
     shadow::print_banner("shadow_studio", "实时体素渲染与交互（图形界面）");
@@ -365,7 +398,7 @@ int main(int argc, char** argv) {
             glViewport(0, 0, size, size);
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
-            renderer.render(camera, size, size);
+            renderer.render(camera, size, size, 1);  // 几何对拍用纯色，不受光照影响
 
             std::vector<uint8_t> rgb;
             read_pixels(size, size, offscreen.id(), rgb);
@@ -434,7 +467,7 @@ int main(int argc, char** argv) {
         glViewport(0, 0, current_width, current_height);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-        renderer.render(camera, current_width, current_height);
+        renderer.render(camera, current_width, current_height, shade_mode);
 
         if (!direct_mode) {
             std::vector<uint8_t> rgb;

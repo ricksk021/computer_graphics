@@ -28,15 +28,26 @@ public:
     // 上传体素网格（只支持单通道）。重复调用会重建纹理。
     bool set_grid(const VoxelGrid& grid, std::string* error);
 
-    // 在已绑定的帧缓冲上渲染一帧。体素网格映射到世界坐标 [-1,1]³。
-    void render(const CameraParams& camera, int width, int height);
+    // 着色模式：0 = 法线光照；1 = 纯色（几何对拍用）；2 = 法线可视化；3 = 梯度模长可视化
+    void render(const CameraParams& camera, int width, int height, int shade_mode = 0);
 
     bool ready() const { return program_.id() != 0 && texture_ != 0; }
 
 private:
     FullscreenTriangle triangle_;
     ShaderProgram program_;
+
+    // 精确占据场：DDA 用它做命中判定（texelFetch 不受过滤影响）
     unsigned int texture_ = 0;
+
+    // 预平滑的密度场：用于确认表面位置
+    unsigned int density_texture_ = 0;
+
+    // 预计算的法线场（RGB，编码为 0.5 + 0.5 * n）。
+    // 在 CPU 上对模糊密度做中心差分再归一化，着色器只需一次 LINEAR 采样；
+    // 这样法线的平滑性由纹理插值保证，不依赖片元着色器里逐像素求梯度的数值细节。
+    unsigned int normal_texture_ = 0;
+
     int grid_res_[3] = {0, 0, 0};
 };
 
