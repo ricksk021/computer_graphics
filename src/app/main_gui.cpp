@@ -42,6 +42,7 @@ void print_usage() {
     std::printf("  --direct             跳过离屏 FBO，直接画窗口\n");
     std::printf("  --verify             DDA 自动对拍（8 个方位角），结果打印后退出\n");
     std::printf("  --verify-shadow      影子图对拍：GPU 影子 vs CPU 投影器三视图\n");
+    std::printf("  --verify-camera      相机朝向自检：标记体必须出现在画面右上角\n");
     std::printf("  --room               渲染三面墙与地面（默认关闭，只画雕塑）\n");
     std::printf("  --shadow-size <像素> 影子图对拍用的图像边长（默认 128）\n");
     std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048）\n");
@@ -94,6 +95,32 @@ shadow::VoxelGrid make_sphere(int n, float radius_ratio = 0.31f) {
     return grid;
 }
 
+// 标记体：一个偏在 (+x, +y) 的小方块。
+// 用来验证相机基向量的朝向——从正前方看它必须出现在画面的右上角。
+shadow::VoxelGrid make_marker(int n) {
+    shadow::VoxelGrid grid(n, n, n, 1, 0);
+    const float center = (static_cast<float>(n) - 1.0f) * 0.5f;
+    const float half = static_cast<float>(n) * 0.06f;
+    // 归一化坐标 (0.55, 0.42, 0) -> 体素坐标
+    const float tx = 0.55f;
+    const float ty = 0.42f;
+    for (int z = 0; z < n; ++z) {
+        const float pz = (static_cast<float>(z) - center) / center;
+        if (std::fabs(pz) > 0.06f) continue;
+        for (int y = 0; y < n; ++y) {
+            const float py = (static_cast<float>(y) - center) / center;
+            if (std::fabs(py - ty) > 0.06f) continue;
+            for (int x = 0; x < n; ++x) {
+                const float px = (static_cast<float>(x) - center) / center;
+                if (std::fabs(px - tx) > 0.06f) continue;
+                grid.set(x, y, z, 255);
+            }
+        }
+    }
+    (void)half;
+    return grid;
+}
+
 // 轴对齐立方体：边长 0.9（世界坐标），用来验证棱边是否清晰
 shadow::VoxelGrid make_cube(int n) {
     shadow::VoxelGrid grid(n, n, n, 1, 0);
@@ -133,8 +160,12 @@ shadow::CameraParams make_camera(float azimuth_deg, float elevation_deg, float d
     for (float& v : forward) v /= length;
 
     // right = normalize(cross(forward, worldUp))，worldUp = (0,1,0)
-    float right[3] = {forward[2] * 1.0f - forward[1] * 0.0f, forward[0] * 0.0f - forward[2] * 0.0f,
-                      forward[1] * 0.0f - forward[0] * 1.0f};
+    // cross((fx,fy,fz), (0,1,0)) = (fy*0 - fz*1, fz*0 - fx*0, fx*1 - fy*0) = (-fz, 0, fx)
+    //
+    // 注意符号：写成 (fz, 0, -fx) 会得到 cross 的相反数，整个画面随之旋转 180°
+    // （水平与垂直同时翻转）。这个错误在对称物体上看不出来，必须用带了绝对
+    // 真值的标记体才能发现——见 --builtin marker。
+    float right[3] = {-forward[2], 0.0f, forward[0]};
     const float right_length =
         std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
     if (right_length < 1e-6f) {
@@ -214,6 +245,7 @@ int main(int argc, char** argv) {
     int verify_samples = 2048;
     int shadow_size = 128;
     bool verify_shadow = false;
+    bool verify_camera = false;
     bool show_room = false;
     float room_half = 2.4f;
     int shade_mode = 0;  // 0 = 光照，1 = 纯色，2 = 法线，3 = 梯度模长
@@ -238,6 +270,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--verify-shadow") {
             verify_shadow = true;
+            continue;
+        }
+        if (arg == "--verify-camera") {
+            verify_camera = true;
             continue;
         }
         if (arg == "--room") {
@@ -329,10 +365,13 @@ int main(int argc, char** argv) {
     } else {
         if (builtin == "cube") {
             grid = make_cube(48);
+        } else if (builtin == "marker") {
+            grid = make_marker(48);
         } else if (builtin == "sphere") {
             grid = make_sphere(48);
         } else {
-            std::fprintf(stderr, "错误: 未知形体 %s（可用 sphere / cube）\n", builtin.c_str());
+            std::fprintf(stderr, "错误: 未知形体 %s（可用 sphere / cube / marker）\n",
+                         builtin.c_str());
             return 2;
         }
     }
@@ -378,6 +417,79 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "离屏帧缓冲初始化失败: %s\n", error.c_str());
         app.shutdown();
         return 1;
+    }
+
+    // ---- 相机朝向自检 ----
+    // 标记体放在 (+x, +y)。从 +z 沿 -z 看过去，它必须出现在画面右上角。
+    // 这条检查带绝对真值，能抓住"左右/上下翻转"这类基向量符号错误——
+    // 而 DDA 对拍抓不到，因为它的 CPU 参考实现用的是同一个相机函数。
+    if (verify_camera) {
+        const int size = 256;
+        std::printf("\n===== 相机朝向自检 =====\n");
+        std::printf("标记体位于 (+x, +y)，相机在 +z 处朝 -z 看，期望出现在画面右上角\n\n");
+
+        shadow::VoxelGrid marker = make_marker(48);
+        shadow::VoxelRenderer marker_renderer;
+        std::string merr;
+        bool ok = marker_renderer.init(&merr) && marker_renderer.set_grid(marker, &merr);
+        if (!ok) {
+            std::fprintf(stderr, "标记体渲染器初始化失败: %s\n", merr.c_str());
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        shadow::Framebuffer fbo;
+        if (!fbo.init(size, size, &error)) {
+            std::fprintf(stderr, "帧缓冲创建失败: %s\n", error.c_str());
+            marker_renderer.destroy();
+            renderer.destroy();
+            app.shutdown();
+            return 1;
+        }
+
+        const shadow::CameraParams camera = make_camera(0.0f, 0.0f, 3.2f, 45.0f, 1.0f);
+        fbo.bind();
+        glViewport(0, 0, size, size);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        marker_renderer.render(camera, size, size, 1);  // 纯色模式，便于按亮度找像素
+
+        std::vector<uint8_t> rgb;
+        read_pixels(size, size, fbo.id(), rgb);  // 翻转成自上而下，便于判断上下
+
+        double sum_x = 0.0, sum_y = 0.0;
+        size_t count = 0;
+        for (int y = 0; y < size; ++y) {
+            for (int x = 0; x < size; ++x) {
+                const size_t i = (static_cast<size_t>(y) * size + x) * 3;
+                const int lum = rgb[i] * 30 + rgb[i + 1] * 59 + rgb[i + 2] * 11;
+                if (lum > 60 * 100) {
+                    sum_x += x;
+                    sum_y += y;
+                    ++count;
+                }
+            }
+        }
+
+        const double cx = count > 0 ? sum_x / static_cast<double>(count) : 0.0;
+        const double cy = count > 0 ? sum_y / static_cast<double>(count) : 0.0;
+        const bool in_right = cx > size / 2.0;
+        const bool in_upper = cy < size / 2.0;  // 图像行号向下增大
+
+        std::printf("  标记体质心 (%.1f, %.1f)，画面中心 (%.0f, %.0f)\n", cx, cy, size / 2.0,
+                    size / 2.0);
+        std::printf("  水平: %s\n", in_right ? "右侧 ✓" : "左侧 ✗（左右翻转了）");
+        std::printf("  垂直: %s\n", in_upper ? "上方 ✓" : "下方 ✗（上下翻转了）");
+
+        const bool passed = count > 0 && in_right && in_upper;
+        std::printf("\n%s\n", passed ? "相机朝向正确" : "相机朝向错误");
+
+        fbo.destroy();
+        marker_renderer.destroy();
+        renderer.destroy();
+        app.shutdown();
+        return passed ? 0 : 1;
     }
 
     // ---- 影子图对拍：GPU 影子 vs CPU 投影器 ----
