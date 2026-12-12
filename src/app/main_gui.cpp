@@ -44,39 +44,84 @@ void print_usage() {
     shadow::print_banner("shadow_studio", "实时体素渲染与交互（图形界面）");
     std::printf("用法:\n");
     std::printf("  shadow_studio [选项]\n\n");
-    std::printf("选项:\n");
-    std::printf("  --vox <文件>         载入体素模型；不给则用 --builtin 生成的解析形体\n");
-    std::printf("  --builtin <名称>     未给 --vox 时生成的形体：sphere（默认）/ cube\n");
-    std::printf("  --azimuth <度>       相机方位角（默认 35）\n");
-    std::printf("  --elevation <度>     相机仰角（默认 22）\n");
-    std::printf("  --distance <值>      相机到原点距离（默认 3.2）\n");
-    std::printf("  --fov <度>           垂直视场角（默认 45）\n");
+
+    std::printf("【最常用】不带参数即加载演示模型并显示舞台全景，推荐这样启动：\n");
+    std::printf("  shadow_studio --room\n\n");
+
+    std::printf("模型与场景:\n");
+    std::printf("  --vox <文件>         载入体素模型。不给时优先加载 assets/models/torus128.vox\n");
+    std::printf("                       （演示主模型），该文件不存在才退回 --builtin 的解析形体\n");
+    std::printf("  --builtin <名称>     解析形体：sphere / cube / marker\n");
+    std::printf("  --room               渲染三面墙与地面（默认关闭，只画雕塑）\n");
+    std::printf("  --view <0..4>        初始视角（0 舞台 / 1-3 正视图 X,Y,Z / 4 自由环绕）\n\n");
+
+    std::printf("相机:\n");
+    std::printf("  --azimuth <度>       方位角（默认 35；带 --room 时为 225）\n");
+    std::printf("  --elevation <度>     仰角（默认 22；带 --room 时为 16）\n");
+    std::printf("  --distance <值>      到原点距离（默认 3.2；带 --room 时为 5.6）\n");
+    std::printf("  --fov <度>           垂直视场角（默认 45）\n\n");
+
+    std::printf("灯光与渲染质量（这几个默认值就是演示配置）:\n");
+    std::printf("  --soft <样本数>      软阴影采样数（默认 12；0 = 硬阴影）\n");
+    std::printf("  --light-radius <r>   光源圆盘半径（默认 0.25）\n");
+    std::printf("  --ao <样本数>        AO 采样数（默认 8；0 = 关闭）\n");
+    std::printf("  --ao-radius <r>      AO 短射线长度（默认 0.25）\n");
+    std::printf("  --light-tilt <i> <a> <b>  把第 i 盏灯（0/1/2）偏转 (a,b) 弧度\n\n");
+
+    std::printf("后处理:\n");
+    std::printf("  --tonemap <0|1>      ACES 色调映射（默认 1）\n");
+    std::printf("  --exposure <值>      曝光（默认 1.0）\n");
+    std::printf("  --bloom <值>         泛光强度（默认 0.25）\n");
+    std::printf("  --vignette <值>      渐晕强度（默认 0.30）\n\n");
+
+    std::printf("窗口与输出:\n");
     std::printf("  --width/--height     窗口尺寸（默认 1280x720）\n");
     std::printf("  --frames <整数>      渲染指定帧数后退出\n");
-    std::printf("  --screenshot <文件>  从离屏缓冲读回像素存 PNG\n");
+    std::printf("  --screenshot <文件>  第 0 帧读回像素存 PNG\n");
+    std::printf("  --shot-size <WxH>    离屏渲染尺寸与窗口解耦，用于高清截图（如 1920x1080）\n");
+    std::printf("  --accum <样本数>     截图时累积多少个抖动样本（默认 1，越大越抗锯齿）\n");
     std::printf("  --direct             跳过离屏 FBO，直接画窗口\n");
-    std::printf("  --verify             DDA 自动对拍（8 个方位角），结果打印后退出\n");
+    std::printf("  --no-ui              不显示参数面板\n\n");
+
+    std::printf("演示动画:\n");
+    std::printf("  --demo [秒数]        三盏灯依次亮起、三张图依次浮现（默认 8 秒），播完退出\n");
+    std::printf("  --record <目录>      配合 --demo：逐帧离屏渲染落盘为 PNG 序列\n");
+    std::printf("  --record-fps <n>     录制帧率（默认 30）\n\n");
+
+    std::printf("优化过程回放:\n");
+    std::printf("  --trace <文件>       读取求解时用 --trace 写出的翻转日志\n");
+    std::printf("  --replay-progress <0..1>  初始回放进度（默认 1 = 终态）\n");
+    std::printf("  --replay-play        启动即自动播放\n\n");
+
+    std::printf("冲突分析:\n");
+    std::printf("  --conflict <文件>    载入目标图并生成冲突图\n");
+    std::printf("  --show-conflict      启动即打开冲突染色（蓝 = 多余影子，红 = 缺失影子）\n\n");
+
+    std::printf("自检（打印结果后退出，返回码 0 = 通过）:\n");
+    std::printf("  --verify             DDA 几何对拍（8 个方位角，内置球体）\n");
     std::printf("  --verify-shadow      影子图对拍：GPU 影子 vs CPU 投影器三视图\n");
-    std::printf("  --verify-camera      相机朝向自检：标记体必须出现在画面右上角\n");
-    std::printf("  --verify-light       拖灯自检：连续偏转灯光，检查影子是否连续变形\n");
-    std::printf("  --view <0..4>        初始视角（0 舞台 / 1-3 正视图 / 4 自由环绕）\n");
-    std::printf("  --light-tilt <i> <a> <b>  把第 i 盏灯（0/1/2）偏转 (a,b) 弧度\n");
-    std::printf("  --soft <样本数>      软阴影采样数（默认 0 = 硬阴影）\n");
-    std::printf("  --light-radius <r>   光源圆盘半径（默认 0.12）\n");
-    std::printf("  --ao <样本数>        AO 采样数（默认 0 = 关闭）\n");
+    std::printf("  --verify-camera      相机朝向自检：标记体应出现在画面右上角\n");
+    std::printf("  --verify-light       拖灯自检：连续偏转灯光，影子应连续变形\n");
     std::printf("  --verify-soft        软阴影自检：半影宽度应随光源半径单调变化\n");
-    std::printf("  --tonemap <0|1>      色调映射开关（默认 1）\n");
-    std::printf("  --exposure <值>      曝光（默认 1.0）\n");
-    std::printf("  --bloom <值>         泛光强度（默认 0.55）\n");
-    std::printf("  --vignette <值>      渐晕强度（默认 0.35）\n");
     std::printf("  --verify-tonemap     色调映射自检：高光不过曝、有滚降、泛光可调\n");
-    std::printf("  --verify-demo        演示自检：影子与目标图的吻合度，及灯偏转 30° 后是否溃散\n");
+    std::printf("  --verify-demo        演示自检：影子与目标图吻合度、灯偏转 30° 后溃散\n");
+    std::printf("  --verify-ui          参数连通性：8 个参数逐个改动后画面应变化\n");
+    std::printf("  --verify-pip         画中画一致性：小窗内容应等于单独正视图渲染\n");
+    std::printf("  --verify-replay      回放一致性：末帧应等于直接加载的 .vox\n");
+    std::printf("  --verify-accum       渐进累积：抖动噪声应随样本数单调下降\n");
+    std::printf("  --verify-conflict    冲突分析（需配 --expect sat|unsat）\n\n");
+
+    std::printf("自检用的其他参数:\n");
     std::printf("  --target <文件>      演示自检用的目标图（.tgt）\n");
-    std::printf("  --room               渲染三面墙与地面（默认关闭，只画雕塑）\n");
+    std::printf("  --expect <sat|unsat> 冲突分析的期望结论\n");
     std::printf("  --shadow-size <像素> 影子图对拍用的图像边长（默认 128）\n");
-    std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048）\n");
-    std::printf("  -h, --help / -v, --version\n");
-    std::printf("\n按 ESC 或关闭窗口退出。\n");
+    std::printf("  --verify-samples <n> 对拍时每条光线的 CPU 采样点数（默认 2048，不得小于 512）\n");
+    std::printf("  -h, --help / -v, --version\n\n");
+
+    std::printf("界面操作:\n");
+    std::printf("  左键拖动 = 转相机，右键拖动 = 偏转当前灯，滚轮 = 缩放\n");
+    std::printf("  1/2/3 = 正视图 X/Y/Z，4 = 自由环绕，0 或 ESC = 回舞台，R = 复位，Tab = 换当前灯\n");
+    std::printf("  ESC 在舞台视角下退出；其他视角先回舞台\n");
 }
 
 bool parse_int(const std::string& text, int& out) {
@@ -852,8 +897,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "错误: 窗口尺寸必须为正\n");
         return 2;
     }
-    // 带房间时默认把相机拉到开放角外侧，否则默认的 3.2 / 35° 会站在墙背后或墙里面
-    if (show_room && !demo_mode) {
+    // 视角 0（舞台全景）**总是**渲染房间，所以相机必须用能看全房间的默认值。
+    // 早先这里只判 --room：不带参数启动时视角仍是 0、房间照样画，但相机停在
+    // 只适合看雕塑的 3.2/35°——结果站在房间内部，看到的是贴脸的一面墙。
+    // 几何对拍（--verify）的参考是解析球体、并按 distance 换算半径，
+    // 不能跟着舞台默认值走，否则基准数字会变。
+    if (initial_view == 0 && !demo_mode && !verify_mode) {
         if (!distance_given) distance = 5.6f;
         if (!azimuth_given) azimuth = 225.0f;
         if (!elevation_given) elevation = 16.0f;
